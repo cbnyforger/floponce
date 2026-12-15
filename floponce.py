@@ -288,7 +288,7 @@ def cmd_run(a):
                     misses += 1
                     if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
                     log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
-                    note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); next check in {a.wait} s")
+                    note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
                     time.sleep(a.wait); continue
                 if not a.dry_run: note(c, note="reading the chain fee multiplier")
                 fm = None if a.dry_run else fee_multiplier(a.rpc)
@@ -297,7 +297,7 @@ def cmd_run(a):
                     misses += 1
                     if misses > a.max_waits: stop(f"fee multiplier {fm:.1f}x above {a.max_fee_multiplier:g}x {misses} times: stopping"); return
                     log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
-                    note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; next check in {a.wait} s")
+                    note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
                     time.sleep(a.wait); continue
                 o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
                 if a.dry_run:
@@ -464,8 +464,8 @@ def mmss(s): return f"{int(s) // 60}:{int(s) % 60:02d}" if s is not None and s >
 LIVE_LABEL = {"LIVE": "LIVE (pid ok)", "LIVE?": "LIVE? (pid ok, start time unknown)", "STALE": "STALE (run gone, no stop record)",
               "DONE": "DONE", None: "no run status (older ledger, or no run yet)"}
 
-def view(s, rows=12, mode="watch"):
-    """The view model both renderers draw. Every state is a word; labels say what the numbers are and are not."""
+def view(s, mode="watch"):
+    """What the screen says. Every state is a word; the INFO notes say what the numbers are and are not."""
     rs, att, live, t_now = s["status"] or {}, s["attempts"], s["live"], s["now"]
     alive = live in ("LIVE", "LIVE?"); tries = rs.get("tries"); by = {}
     for x in att: by.setdefault(x["line"], []).append(x)
@@ -477,87 +477,73 @@ def view(s, rows=12, mode="watch"):
     out = []
     for i, lid in enumerate(order):
         xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]
-        r = dict(line=scrub(lid), state="queued" if alive else "not run", try_=f"{len(real)}/{tries}" if tries else str(len(real)),
-                 miner="-", max="-", took="-", tokens="-", note="", ts=xs[-1]["ts"] if xs else 0, i=i)
+        r = dict(line=scrub(lid), state="not run", try_=f"{len(real)}/{tries}" if tries else str(len(real)),
+                 miner="–", max="–", took="–", tokens="–", note="", ts=xs[-1]["ts"] if xs else 0, i=i)
         def use(x, took_to=None):
             end = x["end_ts"] or took_to
-            r.update(miner=scrub(x["miner"] or "-")[:8], max=f"{x['escrow']:.1f}" if x["escrow"] is not None else "-",
-                     took=mmss(end - x["ts"]) if end and x["ts"] else "-",
-                     tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "-")
+            r.update(miner=scrub(x["miner"] or "–")[:8], max=f"{x['escrow']:.1f}" if x["escrow"] is not None else "–",
+                     took=mmss(end - x["ts"]) if end and x["ts"] else "–",
+                     tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "–")
         if "settled" in st:
             x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
-            if x["end_ts"] is None: r["note"] = "settled (no reply verdict recorded)"           # written by floponce 0.1
-            elif x["reply_note"]: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"])
-            else: r["note"] = "reply accepted" + (f" ({scrub(x['finish_reason'])})" if x["finish_reason"] else "")
+            if x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
+            else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted"
             if len(real) > 1: r["note"] += f"; {len(real) - 1} earlier tr{'y' if len(real) == 2 else 'ies'} failed"
         elif lid == cur and phase == "in_session" and "opening" in st:
-            use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="running", note="in flight, not settled")
+            use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="in session", note="not settled yet")
         elif "opening" in st or "unknown" in st:
             x = [x for x in xs if x["state"] in ("opening", "unknown")][-1]; use(x); r["state"] = "HELD"
             r["note"] = ("interrupted, outcome unknown" if x["state"] == "opening" else "unknown: " + scrub(x["detail"])) + \
                         ": check the wallet's channels, then resolve"
         elif guards.get(lid):
-            r.update(state="skipped", try_="-", note=scrub(guards[lid]))
+            r.update(state="skipped", try_="–", note=scrub(guards[lid]))
         else:
             if real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and len(real) >= tries else "") + scrub(real[-1]["detail"]))
-            elif xs: use(xs[-1]); r.update(state="refused", miner="-", max="-", took="-",
+            elif xs: use(xs[-1]); r.update(state="refused", miner="–", max="–", took="–",
                                            note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
             if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
                 r["state"] = "waiting" if phase.startswith("waiting") else "next"
         out.append(r)
-    rank = {"running": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "queued": 5, "not run": 5}
+    rank = {"in session": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "not run": 5}
     shown = sorted(out, key=lambda r: (rank.get(r["state"], 3), -r["ts"] if rank.get(r["state"], 3) == 3 else r["i"]))
-    count = {}
-    for r in out:
-        k = {"next": "queued", "waiting": "queued", "HELD": "held"}.get(r["state"], r["state"]); count[k] = count.get(k, 0) + 1
-    held = [r["line"] for r in out if r["state"] == "HELD"]
-    opened = sum(1 for x in att if x["state"] != "noffer")
-    settled_max = sum(x["escrow"] or 0 for x in att if x["state"] == "settled")
-    model = (rs.get("model") or (att[-1]["model"] if att else None) or "-").split("/")[-1]
-    fee = rs.get("fee"); mf = rs.get("max_fee")
-    fee_txt = ("fee - (dry run)" if rs.get("dry_run") else f"fee {fee:.1f}x" if fee is not None else "fee ?") + (f" (waits >{mf:g}x)" if mf else "")
-    v = dict(db=scrub(s["db"]), live=live, live_label=LIVE_LABEL.get(live, str(live)), model=scrub(model), clock=clock(t_now),
-             cap_line=f"cap {opened}/{rs['cap']} opened" if rs.get("cap") is not None else f"{opened} opened",
-             money_line=f"settled max {settled_max:.1f} FLOP (offer minimum, not a receipt)",
-             pool=f"pool {rs['pool'] if rs.get('pool') is not None else '-'} eligible",
-             fee_line=f"{fee_txt}   {len(out)} lines: " +
-                      " ".join(f"{count[k]} {k}" for k in ("settled", "held", "running", "failed", "refused", "skipped", "queued", "not run") if count.get(k)),
-             progress=None, now=dict(head="", sub=None, bar=None, style=None), loud=None, rows=shown[:rows], more=max(0, len(shown) - rows),
-             miners=[], log=[], dry=bool(rs.get("dry_run")))
-    v["cap_line"] += " (failed and held count)   " + v.pop("pool")
-    runnable = len(out) - count.get("skipped", 0); fin = count.get("settled", 0) + count.get("held", 0) + count.get("failed", 0)
-    if rs.get("dry_run"): v["progress"] = None
-    elif runnable: v["progress"] = (fin, runnable, f"{fin} of {runnable} runnable lines finished" + (f" ({len(held)} held)" if held else ""))
-    n = v["now"]
+    kinds = [{"next": "not run", "waiting": "not run", "HELD": "held"}.get(r["state"], r["state"]) for r in out]
+    words = [k for k in ("settled", "held", "in session", "failed", "refused", "skipped", "not run") if k in kinds]
+    held = [r["line"] for r in out if r["state"] == "HELD"]; dry = bool(rs.get("dry_run")); fee, mf = rs.get("fee"), rs.get("max_fee")
+    opened = sum(1 for x in att if x["state"] != "noffer"); fin = sum(k in ("settled", "held", "failed") for k in kinds)
+    runnable = len(out) - kinds.count("skipped")
+    v = dict(db=scrub(s["db"]), model=scrub((rs.get("model") or (att[-1]["model"] if att else None) or "–").split("/")[-1]), clock=clock(t_now),
+             badge=("DRY RUN: SPENDS NOTHING", "badge") if dry else ("PAID RUN", "warn") if mode == "live" else ("READ-ONLY: SPENDS NOTHING", "badge"),
+             metrics=[("SETTLED MAX", f"{sum(x['escrow'] or 0 for x in att if x['state'] == 'settled'):.1f} FLOP", "", False),
+                      ("CAP", f"{opened}/{rs['cap']}" if rs.get("cap") is not None else str(opened), "opened", False),
+                      ("POOL", str(rs["pool"]) if rs.get("pool") is not None else "–", "eligible", False),
+                      ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
+             progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
+             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[])
     if alive and phase == "in_session":
         op = [x for x in by.get(cur, []) if x["state"] == "opening"]
-        el = t_now - op[-1]["ts"] if op else 0; lim = (rs.get("duration") or 0) + 600
-        n.update(head=f"NOW  {scrub(cur)}  IN SESSION  {scrub(rs.get('miner'))}  escrow cap {rs.get('escrow') or 0:.1f}" +
-                      (f"  try {len([x for x in by.get(cur, []) if x['state'] != 'noffer'])}/{tries}" if tries else ""),
-                 bar=(el, lim, f"{mmss(el)} of {mmss(lim)}"), sub="one step: open + serve + settle. No progress until the CLI exits.", style="live")
-    elif alive:
-        word = {"reading_offers": "READING OFFERS", "waiting_pool": "WAITING", "waiting_fee": "WAITING", "waiting_wallet": "WAITING", "starting": "STARTING"}.get(phase, "")
-        n.update(head=f"NOW  {scrub(cur) or '-'}  {word + '  ' if word else ''}{scrub(rs.get('note')) or 'between lines'}", style="live")
-        if v["dry"]: n["sub"] = "dry run: nothing is opened or paid"
-    elif live == "DONE":
-        n.update(head=f"DONE  {scrub(rs.get('stop_reason')) or 'stopped'}  ({clock(rs.get('updated_ts'))})", style="done")
-    elif live == "STALE":
-        n.update(head=f"STALE  the run (pid {rs.get('pid')}) is gone and left no stop record (crash or kill); last phase {scrub(phase)}", style="stale")
-    else:
-        n.update(head="no run status in this ledger (an older floponce, or no run yet): attempts only", style="done")
+        now_ = (f"{scrub(cur)} in session on {scrub(rs.get('miner'))}: {mmss(t_now - op[-1]['ts'] if op else 0)} of "
+                f"{mmss((rs.get('duration') or 0) + 600)}; no progress until the CLI exits", "cyan")
+    elif alive: now_ = (scrub(rs.get("note")) or "starting", "amber" if str(phase).startswith("waiting") else "cyan")
+    elif live == "DONE": now_ = (f"DONE: {scrub(rs.get('stop_reason')) or 'stopped'} ({clock(rs.get('updated_ts'))})", "b")
+    elif live == "STALE": now_ = (f"STALE: the run (pid {rs.get('pid')}) is gone and left no stop record (crash or kill); last phase {scrub(phase)}", "AMBER")
+    else: now_ = ("no run status in this ledger (an older floponce, or no run yet): attempts only", "grey")
+    last = max([rs.get("updated_ts") or 0] + [x["end_ts"] or x["ts"] or 0 for x in att])
+    # (pieces, is it a standing note that a short terminal may drop?)
+    v["info"] = [([("SETTLED MAX is the offer minimum, not a receipt", "grey")], True), ([("CAP counts failed and held lines", "grey")], True)]
+    if last: v["info"].append(([(f"last event {clock(last)}" + (f"  ·  {LIVE_LABEL[live]}" if alive else ""), "grey")], False))
+    v["info"].append(([now_], False))
+    if dry: v["info"].append(([("dry run: nothing is opened or paid", "grey")], False))
     if held and not alive:
-        v["loud"] = f"HELD: {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run skips these lines until you resolve them (see status)"
-    word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused"}
-    per = {}
+        v["info"].append(([("HELD", "AMBER"), (f": {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run skips these lines until you resolve them", "amber")], False))
+    elif alive and not dry: v["info"].append(([("a line in session stays ", "grey"), ("HELD", "AMBER"), (" until resolve", "grey")], True))
+    word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused"}; per = {}
     for x in reversed(att[-40:]):
-        m = scrub(x["miner"] or "-")[:8]
-        w = word.get(x["state"]) or ("running" if x["line"] == cur and phase == "in_session" else "held")
+        m = scrub(x["miner"] or "–")[:8]; w = word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
         per.setdefault(m, {}); per[m][w] = per[m].get(w, 0) + 1
-    v["miners"] = [m + " " + " ".join(f"{k} {w}" for w, k in d.items()) for m, d in list(per.items())[:6]]
+    v["miners"] = [(m, " ".join(f"{k} {w}" for w, k in d.items())) for m, d in list(per.items())[:6]]
     ev = []
     for x in att[-12:]:
-        m = scrub(x["miner"] or "-")[:8]
-        ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {m}, escrow cap {x['escrow'] or 0:.1f}"))
+        ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {scrub(x['miner'] or '–')[:8]}, escrow cap {x['escrow'] or 0:.1f}"))
         if x["state"] != "opening":
             d = scrub(x["detail"])[:90]
             txt = {"settled": "settled" + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
@@ -565,39 +551,88 @@ def view(s, rows=12, mode="watch"):
                    "failed": f"failed: {d}", "unknown": f"unknown: {d}", "noffer": f"refused before a channel: {d}"}.get(x["state"], scrub(x["state"]))
             ev.append((x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
     ev.sort(reverse=True)
-    v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # the run's current note is in the NOW block
-    v["footer"] = {"watch": "q quit | a paid run is always a shell command: floponce.py run JOBS --keystore wallet.json",
-                   "live": "Ctrl-C stops the run; a line in session stays HELD until resolve"}.get(mode)
+    v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # what the run does now is in INFO
+    v["key"] = ("q", "quit") if mode == "watch" else ("ctrl-c", "stop the run") if mode == "live" and alive else None
     return v
 
-def plain(v, width=100, color=False):
-    """The view as ASCII lines cropped to `width`; with color, SGR styles only repeat what the words already say."""
-    out = []
-    def add(text="", style=None): out.append((text, style))
-    def bar(done, total, n): k = max(0, min(n, int(n * done / total))) if total else 0; return "[" + "#" * k + "-" * (n - k) + "]"
-    add(f"floponce  READ-ONLY  spends nothing   db {v['db']}   {v['live_label']}   {v['model']}{'   DRY RUN' if v['dry'] else ''}   {v['clock']}", "rev")
-    add(v["money_line"]); add(v["cap_line"]); add(v["fee_line"])
-    if v["progress"]: d, t, label = v["progress"]; add(f"{bar(d, t, max(10, min(44, width - len(label) - 5)))}  {label}")
-    add(); n = v["now"]; add(n["head"], {"stale": "red", "live": "cyan", "done": "bold"}.get(n["style"]))
-    if n["bar"]: add(f"     {bar(n['bar'][0], n['bar'][1], 24)}  {n['bar'][2]} (the CLI's time limit)")
-    if n["sub"]: add("     " + n["sub"])
-    if v["loud"]: add(v["loud"], "red")
-    add()
-    w = max([4] + [len(r["line"]) for r in v["rows"]]); w = min(w, 18)
-    fmt = lambda c: f" {c[0][:w]:<{w}}  {c[1]:<8}  {c[2]:>5}  {c[3]:<8}  {c[4]:>8}  {c[5]:>5}  {c[6]:>6}  {c[7]}"
-    add(fmt(("line", "state", "try", "miner", "max FLOP", "took", "tokens", "note")), "bold")
-    for r in v["rows"]:
-        add(fmt((r["line"], r["state"], r["try_"], r["miner"], r["max"], r["took"], r["tokens"], r["note"])),
-            {"HELD": "red", "running": "cyan", "skipped": "dim", "refused": "dim", "queued": "dim", "not run": "dim"}.get(r["state"]))
-    if v["more"]: add(f" ... {v['more']} more lines", "dim")
-    add(); add("recent miners, one session at a time (not parallel lanes)", "bold"); add(" " + ("   ".join(v["miners"]) or "-"))
-    add(); add("log (from the ledger)", "bold")
-    for c, l, t in v["log"]: add(f" {c}  {l}  {t}")
-    if v["footer"]: add(); add(v["footer"], "dim")
-    sgr = {"bold": "1", "dim": "2", "rev": "7", "red": "1;31", "cyan": "36"}; W = max(20, width - 1)
-    return [f"\x1b[{sgr[s]}m{t[:W].rstrip()}\x1b[0m" if color and s else t[:W].rstrip() for t, s in out]
+ART = (("█▀▀ █   ", "█▀█", " █▀█ ", "█▀█", " █▄ █ █▀▀ █▀▀"), ("█▀  █   ", "█ █", " █▀▀ ", "█ █", " █ ▀█ █   █▀▀"),
+       ("▀   ▀▀▀ ", "▀▀▀", " ▀   ", "▀▀▀", " ▀  ▀ ▀▀▀ ▀▀▀"))
+STATE = {"in session": "cyan", "next": "cyan", "waiting": "cyan", "HELD": "AMBER", "held": "amber", "failed": "amber", "refused": "amber",
+         "settled": "", "skipped": "grey", "not run": "grey"}
 
-def fit(height): return max(3, height - 27)                # table rows that fit under the other blocks
+def screen(v, width, height=None, art=True):
+    """The view as lines of (text, style) pieces, in a 112-column layout that also fits narrower and shorter terminals. In a
+    short one the spacing goes first, then the standing notes, RECENT MINERS and LOG; never the table or what the run does now."""
+    W = max(40, min(width, 132)); size = lambda ps: sum(len(t) for t, _ in ps); line = lambda: [("─" * W, "rule")]
+    def ends(left, right): return left + [(" " * (W - size(left) - size(right)), "")] + right if size(left) + size(right) + 2 <= W else left
+    def rule(name, sub=""):
+        ps = [("── ", "rule"), (name, "b")] + ([("  " + sub, "grey")] if sub else []) + [(" ", "")]
+        return ps + [("─" * max(0, W - size(ps)), "rule")]
+    def cell(t, w, right=False):
+        t = t if len(t) <= w else t[:w - 1] + "…"; return t.rjust(w) if right else t.ljust(w)
+    badge = [(f" {v['badge'][0]} ", v["badge"][1])]
+    meta = [(v["model"], ""), ("  ·  ", "rule"), (v["db"], ""), ("  ·  ", "rule"), (v["clock"], "grey")]
+    def head(big):
+        if big:
+            rows = [[(t, "cyan" if i in (1, 3) else "") for i, t in enumerate(r)] for r in ART]
+            return [rows[0], ends(rows[1] + [("   ", "")] + badge, meta), rows[2]]
+        name = [("fl", "b"), ("o", "CYAN"), ("p", "b"), ("o", "CYAN"), ("nce", "b"), ("   ", "")] + badge
+        return [ends(name, meta) if size(name) + size(meta) + 2 <= W else ends(name, meta[-1:])]
+    big_fits = art and 32 + 3 + size(badge) + 2 + size(meta) <= W
+    q = W // 4; metrics = [[], []]
+    for name, val, unit, warn in v["metrics"]:
+        metrics[0].append((cell(name, q), "grey")); unit = " " + unit if unit else ""
+        metrics[1] += [(val, "AMBER" if warn else "b"), (cell(unit, max(1, q - len(val))), "")]
+    sq = v["squares"]; n = min(len(sq), 40); mark = lambda k: ("□" if k in ("not run", "refused") else "■", STATE[k])
+    left = [("progress  ", "grey")] + [mark(sq[i * len(sq) // n]) for i in range(n)] + [("   " if n else "", ""), (v["progress"], "")]
+    for i, (t, k) in enumerate(v["counts"]): left += [("  ·  " if not i else ", ", "grey"), (t, STATE[k] or "grey")]
+    legend = [mark("settled"), (" settled   ", "grey"), mark("in session"), (" in session   ", "grey")] + \
+             ([mark("held"), (" held   ", "grey")] if "held" in sq else []) + [mark("not run"), (" not run", "grey")]
+    lw = min(18, max([4] + [len(r["line"]) for r in v["rows"]])); a = max(14, lw)
+    airy = all(len(r["note"]) <= W - a - 81 for r in v["rows"]) and W - a - 81 >= 12            # else a tighter table: the notes need the room
+    cols = (a, 16, 5, 20, 10, 12, 12) if airy else (lw, 10, 5, 8, 10, 7, 8); nw = max(4, W - sum(cols) - 6)
+    def row(c, st=None, dim=None):
+        w = cols; s0 = [cell(c[0], w[0]) + "  ", cell(c[1], w[1]), cell(c[2], w[2], True) + "  ", cell(c[3], w[3]), cell(c[4], w[4], True),
+                        cell(c[5], w[5], True), cell(c[6], w[6], True) + "  ", cell(c[7], nw)]
+        return [(t, dim or (st if i == 1 else "grey" if x == "–" else "")) for i, (t, x) in enumerate(zip(s0, c))]
+    body = [row([r[k] for k in ("line", "state", "try_", "miner", "max", "took", "tokens", "note")], STATE.get(r["state"], "")) for r in v["rows"]]
+    none = [[("–", "grey")]]
+    miners = [[p for i, (m, d) in enumerate(v["miners"]) for p in ((("   " if i else "") + m + " ", ""), (d, "grey"))]] if v["miners"] else none
+    log_ = [[(c + "  ", "grey"), (l, "b"), ("  " + t, "")] for c, l, t in v["log"]] or none
+    def build(lvl, n):
+        one = [[]] if lvl < 4 else []; gap = [[], []] if not lvl else one
+        o = head(big_fits and lvl < 2) + [line()] + one + metrics + gap + [rule("LINES"), ends(left, legend)] + one
+        o += [row(("line", "state", "try", "miner", "max FLOP", "took", "tokens", "note"), dim="grey"), [("╌" * W, "rule")]] + body[:n]
+        if n < len(body): o.append([(f"... {len(body) - n} more line{'s' if len(body) - n > 1 else ''}", "grey")])
+        o += gap + ([rule("RECENT MINERS", "one session at a time, not parallel lanes")] + miners + gap if lvl < 5 else [])
+        o += ([rule("LOG", "from the ledger")] + log_ + gap if lvl < 6 else []) + [rule("INFO")]
+        o += [[("• ", "grey")] + ps for ps, standing in v["info"] if lvl < 3 or not standing]
+        if v["key"]: o += one + ([line()] if lvl < 4 else []) + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
+        return o
+    total = len(body); n = min(total, 40)
+    if height:
+        for lvl in range(7):
+            room = height - len(build(lvl, 0)) + (1 if total else 0)             # build(.., 0) already counts a "more lines" row
+            if room >= min(total, 4): break
+        n = min(n, room if room >= total else max(1, room - 1))
+    else: lvl = 0
+    def crop(ps):
+        out, left_ = [], W
+        for t, st in ps:
+            if left_ <= 0: break
+            out.append((t if len(t) <= left_ else t[:left_ - 1] + "…", st)); left_ -= len(t)
+        return out
+    return [crop(ps) for ps in build(lvl, n)]
+
+ASCII = str.maketrans({"─": "-", "╌": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~"})
+SGR = {"b": "1", "grey": "2", "rule": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "badge": "7", "chip": "7", "warn": "7"}
+def plain(v, width=100, height=None, color=False):
+    """The same screen as ASCII lines; with color, SGR styles only repeat what the words already say."""
+    out = []
+    for ps in screen(v, width - 1, height, art=False):
+        while ps and not ps[-1][0].strip() and ps[-1][1] not in ("badge", "chip"): ps = ps[:-1]
+        out.append("".join(f"\x1b[{SGR[s]}m{t.translate(ASCII)}\x1b[0m" if color and s else t.translate(ASCII) for t, s in ps).rstrip())
+    return out
 
 class Region:
     """A block redrawn in place at the bottom of the terminal about once a second (stdlib; like Rich's Live). While it
@@ -684,10 +719,10 @@ def rich_ui():
 def live_view(path, plain_only, mode):
     """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
     ui = None if plain_only else rich_ui()
-    if ui: return ui.live(lambda w, h: view(snapshot(path), fit(h), mode), mode)
+    if ui: return ui.live(lambda w, h: screen(view(snapshot(path), mode), w - 1, h - 1), mode)
     def frame():
         w, h = shutil.get_terminal_size((100, 40))
-        return plain(view(snapshot(path), fit(h), mode), w, color_ok())[:max(1, h - 1)]
+        return plain(view(snapshot(path), mode), w, h - 1, color_ok())[:max(1, h - 1)]
     return Region(frame)
 
 def cmd_watch(a):
@@ -695,7 +730,7 @@ def cmd_watch(a):
     try: snap = snapshot(a.db)
     except sqlite3.Error as e: sys.exit(f"cannot read {a.db}: {e}")
     if a.once or not terminal_ok():                        # pipes, cron, CI, TERM=dumb: one snapshot, no cursor movement
-        print("\n".join(plain(view(snap, 40, "once"), shutil.get_terminal_size((160, 40))[0]))); return
+        print("\n".join(plain(view(snap, "once"), shutil.get_terminal_size((160, 40))[0]))); return
     try:
         with Keys() as keys, live_view(a.db, a.plain, "watch"):
             while keys.get(1.0) not in ("q", "Q", "\x03"): pass          # \x03: Ctrl-C read as a key

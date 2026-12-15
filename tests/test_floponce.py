@@ -209,9 +209,9 @@ class T(unittest.TestCase):
     def test_watch_without_a_terminal_prints_one_snapshot(self):
         self.mixed_ledger(); before = self.ledger_bytes()
         p = self.tool("watch", "--db", self.db); out = p.stdout
-        self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY  spends nothing"), 1)
-        for label in ("DONE  end of the job file", "settled max 3.0 FLOP (offer minimum, not a receipt)", "cap 4/20 opened (failed and held count)",
-                      "recent miners, one session at a time (not parallel lanes)", "log (from the ledger)", "reply accepted (stop)",
+        self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY: SPENDS NOTHING"), 1)
+        for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX is the offer minimum, not a receipt", "4/20 opened", "CAP counts failed and held lines",
+                      "RECENT MINERS  one session at a time, not parallel lanes", "LOG  from the ledger", "reply accepted", "3 settled, 1 held",
                       "HELD: l9: a new run skips these lines until you resolve them", "skipped", "5MinerHe"):
             self.assertIn(label, out)
         for secret in ("k.json", "FAKE_PW", self.d, "5MinerHeldFixture", "\x1b["): self.assertNotIn(secret, out)
@@ -227,19 +227,19 @@ class T(unittest.TestCase):
                  escrow REAL, indexer TEXT, state TEXT, channel TEXT, settle_tx TEXT, reply TEXT, detail TEXT, prompt_chars INTEGER)""")
         c.execute("INSERT INTO attempts(line, ts, miner, model, state, escrow) VALUES('old', 1, '5MinerOld0', 'qwen/qwen3-14b', 'settled', 1.0)"); c.commit(); c.close()
         before = self.ledger_bytes(); p = self.tool("watch", "--db", self.db)
-        self.assertEqual(p.returncode, 0); self.assertIn("no run status in this ledger", p.stdout); self.assertIn("settled (no reply verdict recorded)", p.stdout)
+        self.assertEqual(p.returncode, 0); self.assertIn("no run status in this ledger", p.stdout); self.assertIn("no reply verdict recorded", p.stdout)
         self.assertEqual(self.ledger_bytes(), before)
         cols = {r[1] for r in sqlite3.connect(self.db).execute("PRAGMA table_info(attempts)")}; self.assertNotIn("end_ts", cols)
     def test_stale_run_is_the_loudest_line(self):
         p = self.start_sleeping_run(); p.kill(); p.communicate(timeout=20)
         out = self.tool("watch", "--db", self.db).stdout
-        self.assertIn("STALE  the run (pid", out); self.assertIn("HELD: l0: a new run skips these lines until you resolve them", out)
+        self.assertIn("STALE: the run (pid", out); self.assertIn("HELD: l0: a new run skips these lines until you resolve them", out)
     def test_watch_shows_a_live_session(self):
         p = self.start_sleeping_run()
         try: out = self.tool("watch", "--db", self.db).stdout
         finally: p.kill(); p.communicate(timeout=20)
-        self.assertIn("LIVE (pid ok)", out); self.assertIn("IN SESSION", out); self.assertIn("No progress until the CLI exits", out)
-        self.assertIn("in flight, not settled", out); self.assertRegex(out, r"running\s+1/3\s+5Miner\d")
+        self.assertIn("LIVE (pid ok)", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
+        self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -247,7 +247,7 @@ class T(unittest.TestCase):
         self.assertEqual(rc, 2); self.assertIn("usage:", out); self.assertNotIn("floponce.db", os.listdir(self.d))
         self.one_line(); self.run_tool("ok"); os.rename(self.db, os.path.join(self.d, "floponce.db"))
         rc, out = on_pty([sys.executable, TOOL], b"q", cwd=self.d)    # a terminal and a ledger: the read-only view, q quits
-        self.assertEqual(rc, 0); self.assertRegex(out, r"READ-ONLY\s+spends nothing"); self.assertIn("q quit", out)
+        self.assertEqual(rc, 0); self.assertIn("READ-ONLY: SPENDS NOTHING", out); self.assertRegex(out, r" q\s+quit")
         rc, out = on_pty([sys.executable, TOOL, "--db", os.path.join(self.d, "floponce.db")], b"\x03")   # Ctrl-C quits too
         self.assertEqual(rc, 0); self.assertIn("READ-ONLY", out)
     def test_run_live_without_a_terminal_changes_nothing(self):
@@ -264,14 +264,14 @@ class T(unittest.TestCase):
         for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
             self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
             rc, out = self.live_run("ok", *extra)
-            self.assertEqual(rc, 0); self.assertIn("l0: settled settled", out); self.assertRegex(out, r"READ-ONLY\s+spends nothing")
-            self.assertRegex(out, r"DONE\s+end of the job file"); self.assertIn("Ctrl-C stops the run", out)
+            self.assertEqual(rc, 0); self.assertIn("l0: settled settled", out); self.assertIn("PAID RUN", out); self.assertNotIn("SPENDS NOTHING", out)
+            self.assertIn("DONE: end of the job file", out); self.assertRegex(out, r"ctrl-c\s+stop the run")
             self.assertNotIn("k.json", out.split("l0 ->")[-1]); self.assertEqual(self.states(), [("l0", "settled")])
     def test_run_live_ctrl_c_holds_the_line(self):
         for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
             self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
             rc, out = self.live_run("sleep", *extra, keys=b"\x03", when=self.in_session)
-            self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertRegex(out, r"DONE\s+interrupted \(Ctrl-C\); l0 is HELD until resolve")
+            self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertIn("DONE: interrupted (Ctrl-C); l0 is HELD until resolve", out)
             self.assertEqual(self.states(), [("l0", "opening")]); self.assertEqual(self.status_row()["phase"], "stopped")
 
     # ---------- --wallet-lock: one wallet shared with other tools ----------
@@ -290,7 +290,7 @@ class T(unittest.TestCase):
                 time.sleep(1.5); seen.append(self.calls()); os.rmdir(lock)      # the view redraws once a second
             t = threading.Thread(target=free); t.start(); rc, out = self.live_run("ok", "--wallet-lock", lock, *extra); t.join()
             self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
-            self.assertRegex(out, r"WAITING\s+another program is using this wallet"); self.assertNotIn("w.lock", out)
+            self.assertRegex(out, r"another program is using this wallet; starts when it finishes \(0:0\d\)"); self.assertRegex(out, r"l0\s+waiting"); self.assertNotIn("w.lock", out)
             self.assertFalse(os.path.exists(lock))
     def test_wallet_lock_is_held_in_session_and_freed_on_ctrl_c_and_hangup(self):
         import signal
@@ -402,24 +402,37 @@ class V(unittest.TestCase):
         rows = {r["line"]: r for r in v["rows"]}
         self.assertEqual([rows[k]["state"] for k in "abcd"], ["settled", "settled", "skipped", "not run"])
         v2 = self.f.view(self.snap([dict(line="d", state="noffer", detail="no live signed offer")], st))
-        self.assertEqual({r["line"]: r["state"] for r in v2["rows"]}["d"], "refused"); self.assertIn("1 refused", v2["fee_line"])
+        self.assertEqual({r["line"]: r["state"] for r in v2["rows"]}["d"], "refused"); self.assertIn(("1 refused", "refused"), v2["counts"])
         self.assertEqual(rows["b"]["note"], "reply NOT accepted: reply too short (10 chars); 1 earlier try failed"); self.assertEqual(rows["b"]["try_"], "2/3")
         self.assertEqual(rows["a"]["miner"], "5MinerAb"); self.assertEqual(rows["a"]["took"], "1:00")
-        self.assertEqual(v["money_line"], "settled max 2.0 FLOP (offer minimum, not a receipt)")
-        self.assertTrue(v["cap_line"].startswith("cap 3/2 opened (failed and held count)"))
-        self.assertIn("fee 1.2x (waits >50x)", v["fee_line"]); self.assertEqual(v["now"]["head"][:6], "DONE  ")
-        text = "\n".join(self.f.plain(v, 100))
-        self.assertIn("recent miners, one session at a time (not parallel lanes)", text); self.assertNotIn("5MinerAbc", text)
+        self.assertEqual(v["metrics"], [("SETTLED MAX", "2.0 FLOP", "", False), ("CAP", "3/2", "opened", False), ("POOL", "4", "eligible", False), ("FEE", "1.2x", "", False)])
+        self.assertIn(([("DONE: cap of 2 opened sessions reached (%s)" % self.f.clock(190), "b")], False), v["info"])
+        text = "\n".join(self.f.plain(v, 100)); self.assertTrue(text.isascii())
+        self.assertIn("one session at a time, not parallel lanes", text); self.assertNotIn("5MinerAbc", text)
+    def test_screen_fits_the_terminal_and_keeps_what_matters(self):
+        st = dict(phase="waiting_fee", pid=os.getpid(), started_ts=1, line="job-7", cap=20, tries=3, model="qwen/qwen3-14b", fee=100.0, max_fee=50, updated_ts=190,
+                  note="fee multiplier 100.0x > 50x; waiting 120 s", lines=json.dumps([{"id": f"job-{i}", "guard": None} for i in range(30)]))
+        atts = [dict(line=f"job-{i}", ts=100 + i) for i in range(6)] + [dict(line="job-6", state="unknown", detail="killed")]
+        for mode, live in (("live", "LIVE"), ("watch", "STALE")):
+            v = self.f.view(self.snap(atts, st, live=live), mode)
+            for w in (60, 80, 100, 112, 200):
+                for h in (16, 23, 30, 40, 60):
+                    s = self.f.screen(v, w, h); text = "\n".join("".join(t for t, _ in ps) for ps in s)
+                    self.assertLessEqual(len(s), h, (mode, w, h)); self.assertLessEqual(max(sum(len(t) for t, _ in ps) for ps in s), w)
+                    for must in ("PAID RUN" if mode == "live" else "READ-ONLY: SPENDS NOTHING", "job-6", "HELD", "fee multiplier 100.0x > 50x" if live == "LIVE" else "STALE: the run"):
+                        self.assertIn(must, text, (mode, w, h))
+        self.assertEqual(self.f.view(self.snap([], dict(st, dry_run=1), live="LIVE"), "live")["badge"][0], "DRY RUN: SPENDS NOTHING")
+        self.assertEqual(len(self.f.screen(self.f.view(self.snap([], dict(st, lines='[{"id": "a", "guard": null}]'), live="LIVE"), "live"), 112, 60)), 34)   # the full design
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
     def test_rich_renderer(self):
         from rich.console import Console
         sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
         st = dict(phase="in_session", pid=os.getpid(), started_ts=int(time.time()), line="a", miner="5MinerAb", escrow=1.0, cap=20, tries=3,
                   duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": "a", "guard": None}, {"id": "[bold]b", "guard": None}]))
-        v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), 10, "watch")
-        c = Console(file=io.StringIO(), width=100, color_system=None); c.print(floponce_ui.render(v)); out = c.file.getvalue()
-        for label in ("READ-ONLY", "spends nothing", "LIVE (pid ok)", "IN SESSION", "No progress until the CLI exits", "in flight, not settled",
-                      "(offer minimum, not a receipt)", "recent miners, one session at a time", "[bold]b", "q quit"):
+        v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), "watch")
+        c = Console(file=io.StringIO(), width=113, color_system=None); c.print(floponce_ui.render(self.f.screen(v, 112))); out = c.file.getvalue()
+        for label in ("READ-ONLY: SPENDS NOTHING", "LIVE (pid ok)", "a in session on 5MinerAb", "no progress until the CLI exits", "not settled yet",
+                      "SETTLED MAX is the offer minimum, not a receipt", "one session at a time, not parallel lanes", "[bold]b", " q  quit", "█▀█"):
             self.assertIn(label, out)
 
 if __name__ == "__main__":

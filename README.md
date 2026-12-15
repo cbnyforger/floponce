@@ -131,54 +131,65 @@ python3 floponce.py                            # bare, in a terminal, with an ex
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
   `TERM=dumb` are respected.
 
-The built-in renderer, on a test ledger (fake miners):
+The built-in renderer, on a test ledger (fake miners). With Rich it has colour and the block-letter name:
 
 ```
-floponce  READ-ONLY  spends nothing   db floponce.db   LIVE (pid ok)   qwen3-14b   12:04:31
-settled max 4.0 FLOP (offer minimum, not a receipt)
-cap 7/20 opened (failed and held count)   pool 14 eligible
-fee 1.2x (waits >50x)   13 lines: 4 settled 1 held 1 running 2 skipped 5 queued
-[####################------------------------]  5 of 11 runnable lines finished (1 held)
+floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
+----------------------------------------------------------------------------------------------------
 
-NOW  issue-3747  IN SESSION  5Miner4e  escrow cap 1.0  try 1/3
-     [###---------------------]  4:12 of 30:00 (the CLI's time limit)
-     one step: open + serve + settle. No progress until the CLI exits.
+SETTLED MAX              CAP                      POOL                     FEE
+3.0 FLOP                 4/20 opened              75 eligible              12.3x
 
- line        state       try  miner     max FLOP   took  tokens  note
- issue-3747  running     1/3  5Miner4e       1.0   4:12       -  in flight, not settled
- issue-3746  HELD        1/3  5Miner1b       1.0   2:25       -  unknown: CLI still running after 1
- issue-3748  settled     1/3  5Miner0a       1.0   1:58     702  reply accepted (length)
- issue-3745  settled     2/3  5Miner3d       1.0   1:58     640  reply accepted (stop); 1 earlier t
- issue-3744  settled     1/3  5Miner0a       1.0   2:14     812  reply accepted (stop)
- issue-3743  settled     1/3  5Miner2c       1.0   1:40      41  reply NOT accepted: reply too shor
- issue-3749  skipped       -  -                -      -       -  ~262,410 G_n planned (> 240,000):
- issue-3750  skipped       -  -                -      -       -  prompt ~3100 tokens is more than 4
- issue-3751  queued      0/3  -                -      -       -
- issue-3752  queued      0/3  -                -      -       -
- ... 3 more lines
+-- LINES -------------------------------------------------------------------------------------------
+progress  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 not run
 
-recent miners, one session at a time (not parallel lanes)
- 5Miner4e 1 running   5Miner0a 2 settled   5Miner1b 1 held 1 failed   5Miner3d 1 settled   5Miner2c
+line        state       try  miner     max FLOP   took  tokens  note
+----------------------------------------------------------------------------------------------------
+issue-3747  in session  1/3  5Miner4F       1.0   2:13       -  not settled yet
+issue-3746  settled     1/3  5Miner1b       1.0   3:00     655  reply accepted
+issue-3745  settled     1/3  5Miner3d       1.0   3:10     702  reply accepted
+issue-3744  settled     1/3  5Miner0a       1.0   3:20     812  reply accepted
+issue-3748  not run     0/3  -                -      -       -
+... 2 more lines
 
-log (from the ledger)
- 12:00:19  issue-3747  opened on 5Miner4e, escrow cap 1.0
- 12:00:16  issue-3746  unknown: CLI still running after 1800 s (killed): check the wallet's channel
- 12:00:09  issue-3748  settled, 702 tokens, finish length
- 11:58:11  issue-3748  opened on 5Miner0a, escrow cap 1.0
- 11:57:51  issue-3746  opened on 5Miner1b, escrow cap 1.0
+-- RECENT MINERS  one session at a time, not parallel lanes ----------------------------------------
+5Miner4F 1 in session   5Miner1b 1 settled   5Miner3d 1 settled   5Miner0a 1 settled
+
+-- LOG  from the ledger ----------------------------------------------------------------------------
+11:33:43  issue-3747  opened on 5Miner4F, escrow cap 1.0
+11:30:56  issue-3746  settled, 655 tokens, finish stop
+11:27:56  issue-3746  opened on 5Miner1b, escrow cap 1.0
+11:27:36  issue-3745  settled, 702 tokens, finish length
+11:24:26  issue-3745  opened on 5Miner3d, escrow cap 1.0
+
+-- INFO --------------------------------------------------------------------------------------------
+* SETTLED MAX is the offer minimum, not a receipt
+* CAP counts failed and held lines
+* last event 11:35:46  |  LIVE (pid ok)
+* issue-3747 in session on 5Miner4F: 2:13 of 30:00; no progress until the CLI exits
+* a line in session stays HELD until resolve
+
+----------------------------------------------------------------------------------------------------
+ ctrl-c  stop the run
 ```
 
 What the labels mean:
 
-- **`settled max … FLOP (offer minimum, not a receipt)`**: the escrow caps of the settled sessions, added up. A
-  session can cost less. The chain has the real figures.
-- **`cap n/N opened (failed and held count)`**: what `--cap` counts: every open except a refused one.
-- **`IN SESSION … No progress until the CLI exits`**: the official CLI reports nothing while a session runs (open, serve
-  and settle are one step), so the bar is elapsed time against the CLI's time limit (`--duration` + 600 s), not progress.
-- **`recent miners, one session at a time`**: floponce runs one session at a time. These are not parallel lanes.
+- **`PAID RUN`**: this screen belongs to a `run --live` that pays for its sessions. `watch` shows **`READ-ONLY: SPENDS
+  NOTHING`** instead, because it only reads the ledger, and a dry run shows **`DRY RUN: SPENDS NOTHING`**.
+- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up (the offer minimum, not a receipt). A session can
+  cost less. The chain has the real figures.
+- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
+- **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
+- **`INFO`** says what the run is doing now: reading offers, waiting (for fees, offers or the wallet), in session, or why
+  it stopped.
+- **`in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a session runs (open, serve and settle
+  are one step), so this is elapsed time against the CLI's time limit (`--duration` + 600 s), not progress.
+- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
-  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, they are on the loudest line:
-  a new run skips them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
+  them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+- The full layout needs about 113 columns and 36 rows. A smaller terminal gets a tighter one.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
 
