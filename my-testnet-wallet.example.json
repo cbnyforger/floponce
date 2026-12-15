@@ -1,0 +1,18 @@
+{
+  "encoded": "PLACEHOLDER-the-encrypted-key-goes-here-do-not-edit-by-hand",
+  "encoding": {
+    "content": [
+      "pkcs8",
+      "sr25519"
+    ],
+    "type": [
+      "scrypt",
+      "xsalsa20-poly1305"
+    ],
+    "version": "3"
+  },
+  "address": "PLACEHOLDER-your-public-address-5...",
+  "meta": {
+    "name": "EXAMPLE ONLY: create your own my-testnet-wallet.json (see README, Wallet file)"
+  }
+}

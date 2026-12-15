@@ -4,6 +4,9 @@
 *.db.lock
 *keystore*.json
 *wallet*.json
+my-testnet-wallet.json
+!my-testnet-wallet.example.json
 results*.md
 results*.jsonl
 __pycache__/
+.venv/

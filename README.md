@@ -14,6 +14,8 @@ each line paid once.**
 - **Community tool, real spend.** It is not a FLOP Labs product. A settled session spends real testnet FLOP. A failed
   open is retried on a different miner; a settled line stays settled, whatever the reply looks like.
 
+The repo comes with a one-line [`jobs.jsonl`](jobs.jsonl) to try first; replace it with your own requests.
+
 Defaults spend at most `--cap 20` sessions × `--max-flop 2` = **40 testnet FLOP** per ledger (escrow is the offer
 minimum, rounded up to 0.1 FLOP). Lower them for a first run.
 
@@ -30,7 +32,24 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 - Python 3.10+. The core, `floponce.py`, uses the standard library only. Optional: `pip install rich` for a nicer
   live view (drawn by `floponce_ui.py`); without Rich the view uses its own plain renderer.
 - Node.js 22+ (the tool runs `npx @flop-labs/cli@0.12.1`; set `FLOPONCE_CLI_VERSION` to pin another release).
-- A funded FLOP **testnet** wallet as a Polkadot JSON keystore. See the FLOP docs for `flop wallet` and the faucet.
+- A funded FLOP **testnet** wallet (next section).
+
+## Wallet file
+
+floponce reads your wallet from an encrypted Polkadot JSON keystore. Create one with the official CLI, then ask the
+faucet for testnet FLOP:
+
+```
+read -rs FLOP_PW && export FLOP_PW     # type a password of your choice, then Enter
+npx @flop-labs/cli@0.12.1 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW
+npx @flop-labs/cli@0.12.1 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
+```
+
+Already have a testnet wallet? Save its exported keystore as `my-testnet-wallet.json`.
+
+[`my-testnet-wallet.example.json`](my-testnet-wallet.example.json) shows the shape of the file. Its `encoded` field is a
+placeholder, not a key. Git ignores `my-testnet-wallet.json`. Never commit that file, and never put a real key in the
+example.
 
 ## Job file
 
