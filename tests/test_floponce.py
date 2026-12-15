@@ -300,7 +300,8 @@ class T(unittest.TestCase):
         for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
             self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
             rc, out = self.live_run("ok", *extra)
-            self.assertEqual(rc, 0); self.assertIn("l0: settled settled", out); self.assertIn("PAID RUN", out); self.assertNotIn("SPENDS NOTHING", out)
+            self.assertEqual(rc, 0); self.assertNotIn("l0: settled settled", out); self.assertNotIn("l0 -> ", out)       # the view says both
+            self.assertRegex(out, r"l0\s+\S\s+settled"); self.assertIn("PAID RUN", out); self.assertNotIn("SPENDS NOTHING", out)
             self.assertIn("DONE: end of the job file", out); self.assertRegex(out, r"ctrl-c\s+stop the run")
             self.assertNotIn("k.json", out.split("l0 ->")[-1]); self.assertEqual(self.states(), [("l0", "settled")])
     def test_run_live_ctrl_c_holds_the_line(self):
@@ -328,6 +329,25 @@ class T(unittest.TestCase):
             self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
             self.assertRegex(out, r"another program is using this wallet; starts when it finishes \(0:0\d\)"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
             self.assertFalse(os.path.exists(lock))
+    def test_the_wallet_wait_is_printed_only_without_the_live_view(self):
+        line = r"\d\d:\d\d:\d\d the wallet is in use by another program; waiting up to 0:03"; lock = os.path.join(self.d, "w.lock"); os.mkdir(lock); self.one_line()
+        wait = ("--wallet-lock", lock, "--wait", "3", "--max-waits", "1")
+        for extra in ((), ("--live",)): self.assertRegex(self.run_tool("ok", *wait, *extra).stdout, line)      # no terminal: the only notice, also with --live
+        rc, out = on_pty([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix, "--rpc",
+                          "http://127.0.0.1:9", *wait], env=dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log))
+        self.assertEqual(rc, 0); self.assertRegex(out, line); self.assertNotIn("WAITING", out)                # a terminal without --live
+        for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
+            rc, out = self.live_run("ok", *wait, *extra)
+            self.assertEqual(rc, 0); self.assertNotIn("waiting up to", out); self.assertIn("another program is using this wallet", out)
+            self.assertNotRegex(out, r"\d\d:\d\d:\d\d the wallet was still in use"); self.assertIn("DONE: the wallet was still in use: stopping", out)
+        self.assertEqual(self.states(), []); self.assertTrue(os.path.exists(lock))
+    def test_the_live_view_prints_what_it_does_not_show(self):
+        with open(self.jobs, "a") as f: f.write(json.dumps({"id": "big", "prompt": "x" * 40000, "max_tokens": 200}) + "\n")
+        for extra in (("--plain",), ()):
+            [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+            rc, out = self.live_run("fail", "--tries", "1", *extra); self.assertEqual(rc, 0)
+            self.assertRegex(out, r"\d\d:\d\d:\d\d skip big: "); self.assertRegex(out, r"\d\d:\d\d:\d\d l0: failed ")       # the reasons, in full
+            self.assertNotRegex(out, r"\d\d:\d\d:\d\d l0: 1 tries used")
     def test_wallet_lock_is_held_in_session_and_freed_on_ctrl_c_and_hangup(self):
         import signal
         lock = os.path.join(self.d, "w.lock")
@@ -494,9 +514,13 @@ class V(unittest.TestCase):
                 for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
                 for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
-        for name, sentence in (("wallet", "starts when it finishes (1:24)"), ("capped", "│   cap of 4 opened sessions reached (" + self.f.clock(9000) + ")"),
-                               ("stale", "│   the run (pid "), ("between", "│   last session settled "), ("starting", "│   starting ")):
-            self.assertIn(sentence, "\n".join(self.text(self.state(name))))
+        for name in self.STATES:                                      # the state line is said once, in INFO
+            v = self.state(name); said = next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
+            for out in ("\n".join(self.text(v)), "\n".join(self.f.plain(v, 113))):
+                for part in (self.f.said(said), said.split(": ", 1)[-1]): self.assertEqual(out.count(self.f.said(part)), 1 if part != "settled" else out.count(part), (name, part))
+        for w, h in ((60, 16), (80, 23), (112, 29), (112, None)):
+            for out in ("\n".join(self.text(self.state("wallet"), w, h)), "\n".join(self.f.plain(self.state("wallet"), w + 1, h))):
+                self.assertEqual((out.count("another program is using this wallet"), out.count("(1:24)")), (1, 1), (w, h))
         self.assertRegex("\n".join(self.text(self.state("capped"))), r"│   SETTLED +HELD +FAILED +REFUSED +SKIPPED +QUEUED +│\n│   1 +1 +1 +1 +1 +3 +│")
     def test_every_state_fits_the_terminal(self):
         for name, (_, _, title) in self.STATES.items():
@@ -509,12 +533,13 @@ class V(unittest.TestCase):
                         self.assertLessEqual(max(map(len, s)), W, at)
                         for l in s:
                             if l[:1] in tuple("│╭╰├"): self.assertEqual((len(l), l[-1]), (W, dict(zip("│╭╰├", "│╮╯┤"))[l[0]]), at)
-                        musts = [v["badge"][0], self.f.said(self.f.doing(v)[2][0])[:30]]                   # the state line, whatever else goes
-                        if (h or 60) >= 23: musts.append(f" {title} ")
+                        musts = [v["badge"][0], self.f.said(next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event ")))[:30]]   # the state line, whatever else goes
+                        card = (h or 60) >= 23 + (mode == "watch")               # 23 rows are drawn in a 24-row terminal: `run --live` keeps the card there
+                        if card: musts.append(f" {title} ")
                         if any(r["state"] == "HELD" for r in v["rows"]): musts += ["■ HELD", "line-3", "HELD: ", " FLOP at risk: check ", "resolve"]
                         if name == "wallet": musts.append("(1:24)")
                         for must in musts: self.assertIn(must, text, at)
-                        self.assertEqual("IN SESSION" in text, name == "session" and (h or 60) >= 23, at) if h != 20 else None
+                        if card: self.assertEqual("IN SESSION" in text, name == "session", at)
                         p = self.f.plain(v, w + 1, h, color=True); self.assertTrue("".join(p).isascii()); self.assertLessEqual(len(p), h or len(s), at)
     def test_panels_keep_their_place_between_sessions(self):
         frame = lambda s: [(i, l[:1]) for i, l in enumerate(s) if l[:1] in tuple("╭╰├") or l.startswith("──")]; heads = lambda s: [(i, l) for i, l in enumerate(s) if "MINER  " in l and "LINE" in l]
@@ -530,6 +555,26 @@ class V(unittest.TestCase):
             t = "\n".join(self.text(self.state("between"), w, h))
             self.assertIn("last session settled", t); self.assertNotIn("settled: settled", t)
 
+    def test_borders_have_the_colour_of_the_logo(self):
+        f = self.f; self.assertEqual(f.LOGO_O, f.BORDER)
+        for name in self.STATES:
+            for w, h in ((60, 16), (80, 23), (112, 29), (112, None), (200, 60)):
+                ps = [p for row in f.screen(self.state(name), w, h) for p in row]; frames = [st for t, st in ps if set(t) & set("│╭╮╰╯├┤─")]
+                self.assertEqual(set(frames), {f.BORDER}, (name, w, h)); self.assertTrue([st for t, st in ps if t in ("o", "█▀█", "█ █", "▀▀▀") and st.lower() == f.BORDER])
+        if HAVE_RICH:
+            sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
+            for style, _ in floponce_ui.STYLE.values(): self.assertEqual(style[f.LOGO_O.upper()].split()[-1], style[f.BORDER])
+    def test_empty_lines_under_the_name_above_info_and_above_the_key(self):
+        for name in self.STATES:
+            for mode in ("live", "watch"):
+                for lines in (1, 2, 8, 60):
+                    for w in (60, 80, 100, 112, 132, 200):
+                        for h in (20, 23, 27, 29, 40, 60, None):
+                            v = self.state(name, mode, lines); s = [l.strip() for l in self.text(v, w, h)]; at = (name, mode, lines, w, h)
+                            logo = next(i for i, l in enumerate(s) if v["clock"] in l); logo += 1 if s[0].startswith("█") else 0
+                            self.assertEqual((s[logo + 1], bool(s[logo + 2])), ("", True), at)
+                            self.assertEqual(s[s.index(next(l for l in s if l.startswith("── INFO"))) - 1], "", at)
+                            if v["key"]: self.assertEqual((s[-3:-1], s[-1], bool(s[-4])), (["", ""], "  ".join(v["key"]), True), at)        # exactly two, and the key is the last row
     def test_session_card_columns(self):
         order = ["LINE", "OPENED", "MINER", "TRY", "ESCROW CAP", "CLI TIME LIMIT"]; values = ["line-1", self.f.clock(9000), "5MinerAb", "1/3", "0.9 FLOP", "2:12 / 30:00"]
         for name, vals in (("session", values), ("wallet", ["line-1", "–", "–", "0/3", "–", "–"]), ("between", ["–"] * 6)):
@@ -594,7 +639,7 @@ class V(unittest.TestCase):
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}
-        self.assertLessEqual({"session", "edge", "tile", "red", "RED"}, used); self.assertLessEqual(used, set(self.f.SGR))
+        self.assertLessEqual({"session", "dot", "tile", "red", "RED"}, used); self.assertLessEqual(used, set(self.f.SGR))
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
             for style, _ in floponce_ui.STYLE.values(): self.assertEqual(set(self.f.SGR) | {""}, set(style))

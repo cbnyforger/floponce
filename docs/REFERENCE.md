@@ -79,12 +79,15 @@ The tool runs `npx @flop-labs/cli@0.12.1`. Set `FLOPONCE_CLI_VERSION` to pin ano
 ```
 python3 floponce.py watch                      # floponce.db in this directory; q or Ctrl-C quits
 python3 floponce.py watch --db other.db        # another ledger
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, under the run's log lines
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, of this run
 python3 floponce.py                            # bare, in a terminal, with an existing floponce.db: the same view
 ```
 
 - Without a terminal (a pipe, cron, CI), `watch` prints one snapshot and exits; `--once` does that in a terminal too.
   `run --live` without a terminal prints one note on stderr and otherwise runs exactly as without it.
+- With `--live`, the run prints only the lines the view doesn't show in full, above it: an offer list it can't read, a
+  skipped line, a session that didn't settle, a reply that wasn't accepted, and dry-run picks. Without `--live` it prints
+  every line.
 - Bare `floponce` opens the view only when stdout is a terminal and the ledger already exists. Otherwise it prints the
   usage and exits 2, as before. It never creates a ledger.
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
@@ -102,7 +105,8 @@ What the labels mean:
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
 - **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
   `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
-  appear only while a session runs. After the run it shows how many lines ended in each state. `INFO` has the same state line.
+  appear only while a session runs. After the run it shows how many lines ended in each state. The sentence that explains
+  the state, with the time it has lasted, is in `INFO`.
 - **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
   session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
   + 600 s), not progress. `#` is the time used so far, `.` the time left.
@@ -114,8 +118,9 @@ What the labels mean:
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 117 columns and 65 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
-  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG, the logo and, last, the first card.
+- The full layout needs about 117 columns and 68 rows. A smaller terminal gets a tighter one. A narrow one leaves out the
+  TOKENS and TOOK columns, and below 84 columns the logo. A short one leaves out the spacing, the notes, RECENT MINERS,
+  LOG, the logo, the tiles and, last, the first card. In 24 rows a run still has the card, the table, `INFO` and the key.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
 

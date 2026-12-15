@@ -36,7 +36,9 @@ def fee_multiplier(rpc):
         return None
 
 def now(): return int(time.time())
-def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
+def log(*a, in_view=False):
+    """One line of output. in_view: the live view says the same, so print it only when there is no live view on the screen."""
+    if not (in_view and view_on_screen()): print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 def gn_per_token(model):
     s = (model or "").lower().split("/")[-1]
@@ -232,7 +234,7 @@ def wait_for_wallet(c, lock, line, limit):
     while not lock.take():
         w = int(time.monotonic() - t0)
         if w >= limit: return False
-        if not w: log(f"the wallet is in use by another program; waiting up to {mmss(limit)}")
+        if not w: log(f"the wallet is in use by another program; waiting up to {mmss(limit)}", in_view=True)
         note(c, phase="waiting_wallet", line=line, miner=None, escrow=None,
              note=f"another program is using this wallet; starts when it finishes ({mmss(w)})")
         time.sleep(min(2, limit - w))
@@ -258,10 +260,10 @@ def cmd_run(a):
     reg = registry(a.registry) if a.registry else None
     status_begin(c, a, verdicts)
     st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
-    def stop(msg): log(msg); st["stop"] = msg
+    def stop(msg): log(msg, in_view=True); st["stop"] = msg
     lock = WalletLock(a.wallet_lock) if a.wallet_lock and not a.dry_run else None
     if lock: signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))     # closing the terminal also frees the wallet
-    shown = None                                           # --live: the same read-only view, drawn under the log lines
+    shown = None                                           # --live: the same read-only view, under the few lines it doesn't show
     if a.live and not terminal_ok(): print("floponce: --live needs a terminal; running without the live view", file=sys.stderr)
     try:
         if a.live and terminal_ok():                       # advisory: a view that fails never stops the run
@@ -275,10 +277,10 @@ def cmd_run(a):
                 state, rows = line_state(c, j["id"])
                 if state != "open":
                     msg = 'done' if state == 'done' else 'held (outcome unknown; see status)'
-                    log(f"{j['id']}: {msg}"); note(c, phase="between", line=j["id"], miner=None, escrow=None, note=msg); break
+                    log(f"{j['id']}: {msg}", in_view=True); note(c, phase="between", line=j["id"], miner=None, escrow=None, note=msg); break
                 tries = sum(1 for r in rows if r[0] not in ("noffer",))
                 if tries >= a.tries:
-                    log(f"{j['id']}: {tries} tries used, giving up")
+                    log(f"{j['id']}: {tries} tries used, giving up", in_view=True)
                     note(c, phase="between", line=j["id"], miner=None, escrow=None, note=f"{tries} tries used, giving up"); break
                 if opened() >= a.cap: stop(f"cap of {a.cap} opened sessions reached"); return
                 if lock and not wait_for_wallet(c, lock, j["id"], a.wait * a.max_waits):
@@ -291,7 +293,7 @@ def cmd_run(a):
                 if len(pool) < a.min_pool:
                     misses += 1
                     if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
-                    log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
+                    log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s", in_view=True)
                     note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
                     time.sleep(a.wait); continue
                 if not a.dry_run: note(c, note="reading the chain fee multiplier")
@@ -300,7 +302,7 @@ def cmd_run(a):
                 if fm is not None and fm > a.max_fee_multiplier:      # the CLI refuses the open above its ceiling (50x by default)
                     misses += 1
                     if misses > a.max_waits: stop(f"fee multiplier {fm:.1f}x above {a.max_fee_multiplier:g}x {misses} times: stopping"); return
-                    log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
+                    log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s", in_view=True)
                     note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
                     time.sleep(a.wait); continue
                 o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
@@ -326,7 +328,7 @@ def cmd_run(a):
                     if claimed: settle_key(reg, j["key"], "failed")
                     raise
                 st["line"] = j["id"]
-                log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP")
+                log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"],
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
                 r = run_session(a, o, j["prompt"], mt); end = now(); why = None
@@ -339,7 +341,7 @@ def cmd_run(a):
                            r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
-                log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}")
+                log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}", in_view=r["state"] == "settled")
                 note(c, phase="between", note=f"{r['state']}: {r.get('detail', '')[:120]}")
                 if r["state"] == "settled":
                     if why: log(f"{j['id']}: settled but reply not accepted ({why}); the line stays settled and is not paid again")
@@ -561,6 +563,7 @@ def view(s, mode="watch"):
 
 ART = (("█▀▀ █   ", "█▀█", " █▀█ ", "█▀█", " █▄ █ █▀▀ █▀▀"), ("█▀  █   ", "█ █", " █▀▀ ", "█ █", " █ ▀█ █   █▀▀"),
        ("▀   ▀▀▀ ", "▀▀▀", " ▀   ", "▀▀▀", " ▀  ▀ ▀▀▀ ▀▀▀"))
+LOGO_O = BORDER = "cyan"                                   # the o's in the name and every border, card and divider: one colour
 STATE = {"in session": "CYAN", "next": "cyan", "waiting": "amber", "HELD": "AMBER", "held": "amber", "failed": "red", "refused": "red",
          "settled": "", "skipped": "grey", "not run": "grey", "used": "", "current": "cyan", "left": "grey"}        # the last three: time tiles
 def shown(t): return t.replace("not run", "queued")        # the screen's word for a line that has not run yet; view() keeps its key
@@ -604,44 +607,43 @@ def session_time(v):
             a, b, c, d = map(int, m.groups()); return (a * 60 + b, c * 60 + d) if c * 60 + d else None
 def said(t): return re.sub(r"^(\w+): \1$", r"last session \1", t)   # between sessions the ledger's note reads "settled: settled"
 def doing(v):
-    """(title, its style, what the run does now) for the first card: the rows and the state line view() put in INFO, nothing else."""
+    """(title, its style) of the first card, from the rows and the state line view() put in INFO. The line itself stays in INFO only."""
     text, st = next(ps[0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
-    if any(r["state"] == "in session" for r in v["rows"]): return "IN SESSION", "session", (text, st)
-    title, ts = {"b": ("DONE", "chip"), "AMBER": ("STALE", "warn"), "amber": ("WAITING", "warn"), "grey": ("NO RUN STATUS", "chip")}.get(st) or \
-                ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["log"] else "BETWEEN SESSIONS", "chip")
-    return title, ts, (text.removeprefix(title + ": "), st)
+    if any(r["state"] == "in session" for r in v["rows"]): return "IN SESSION", "session"
+    return {"b": ("DONE", "chip"), "AMBER": ("STALE", "warn"), "amber": ("WAITING", "warn"), "grey": ("NO RUN STATUS", "chip")}.get(st) or \
+           ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["log"] else "BETWEEN SESSIONS", "chip")
 
 def screen(v, width, height=None, art=True):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. At a given size each
     panel keeps its place and height from session to session. In a short terminal the spacing goes first, then the standing notes,
-    RECENT MINERS, LOG, the last rule, the blank rows, the logo, and last the first card; never the table, what is HELD or what
-    the run does now."""
+    RECENT MINERS, LOG, the last rule, the first rule, the blank rows around the cards, the logo, the time bar and the first card. The
+    blank rows under the name, above INFO and above the key go last; the table, what is HELD and what the run does now never do."""
     W = max(40, min(width, 132)); pad = 3 if W >= 80 else 1; room = W - 2 - 2 * pad; rows = v["rows"]; none = [("–", "grey")]
-    line = [("─" * W, "rule")]
+    line = [("─" * W, BORDER)]
     def ends(left, right): return left + [(" " * (W - size(left) - size(right)), "")] + right if size(left) + size(right) + 2 <= W else left
     def rule(name, sub=""):
-        ps = [("── ", "rule"), (name, "b")] + ([("  " + sub, "grey")] if sub else []) + [(" ", "")]
-        return ps + [("─" * max(0, W - size(ps)), "rule")]
-    def frame(lines, st): return [[("│" + " " * pad, st)] + ps + [(" " * (W - 2 - pad - size(ps)), ""), ("│", st)] for ps in (crop(ps, room) for ps in lines)]
-    def edge(l, r, st="rule"): return [(l + "─" * (W - 2) + r, st)]
+        ps = [("── ", BORDER), (name, "b")] + ([("  " + sub, "grey")] if sub else []) + [(" ", "")]
+        return ps + [("─" * max(0, W - size(ps)), BORDER)]
+    def frame(lines): return [[("│" + " " * pad, BORDER)] + ps + [(" " * (W - 2 - pad - size(ps)), ""), ("│", BORDER)] for ps in (crop(ps, room) for ps in lines)]
+    def edge(l, r): return [(l + "─" * (W - 2) + r, BORDER)]
     def flop(t): return none if t == "–" else [(t, "b"), (" FLOP", "grey")]
     def value(t, st=""): return none if t == "–" else [(t, st)]
 
     badge = [(f" {v['badge'][0]} ", v["badge"][1])]
-    meta = [(v["model"], ""), ("  ·  ", "rule"), (v["db"], ""), ("  ·  ", "rule"), (v["clock"], "grey")]
+    meta = [(v["model"], ""), ("  ·  ", "dot"), (v["db"], ""), ("  ·  ", "dot"), (v["clock"], "grey")]
     for i, icon in enumerate(ICONS.get(os.environ.get("FLOPONCE_ICONS", "").lower(), ICONS[""]) if art else ""): meta.insert(3 * i, (icon + " ", "grey"))
     def head(big):
         if big and art and 32 + 3 + size(badge) + 2 + size(meta) <= W:
-            art_ = [[(t, "cyan" if i in (1, 3) else "") for i, t in enumerate(r)] for r in ART]
+            art_ = [[(t, LOGO_O if i in (1, 3) else "") for i, t in enumerate(r)] for r in ART]
             return [art_[0], ends(art_[1] + [("   ", "")] + badge, meta), art_[2]]
-        name = [("fl", "b"), ("o", "CYAN"), ("p", "b"), ("o", "CYAN"), ("nce", "b"), ("   ", "")] + badge
+        name = [("fl", "b"), ("o", LOGO_O.upper()), ("p", "b"), ("o", LOGO_O.upper()), ("nce", "b"), ("   ", "")] + badge
         return [ends(name, meta) if size(name) + size(meta) + 2 <= W else ends(name, meta[-1:])]      # only the clock: always fits
     ms = [([(name, "grey")], [(val, "AMBER" if warn else "b"), (" " + unit if unit else "", "")]) for name, val, unit, warn in v["metrics"]]
     metrics = [columns([m[i] for m in ms], [max(w, size(a), size(b)) for w, (a, b) in zip((12, 14, 12, 6), ms)], W) for i in (0, 1)]
 
     # The first card: the session, or what the run does instead. Its height and columns are the same in every state.
     v = dict(v, info=[([(said(ps[0][0]), *ps[0][1:])] + list(ps[1:]), standing) for ps, standing in v["info"]])
-    title, title_st, now_ = doing(v); cur = next((r for r in rows if r["state"] == "in session"), None); t = session_time(v) if cur else None
+    title, title_st = doing(v); cur = next((r for r in rows if r["state"] == "in session"), None); t = session_time(v) if cur else None
     lw = min(18 if W >= 80 else 10, max([4] + [len(r["line"]) for r in rows])); tw = max([3] + [len(r["try_"]) for r in rows])
     if title in ("DONE", "STALE", "NO RUN STATUS"):
         card = [(shown(k).upper(), [(c.split()[0], STATE[k].upper() if k == "held" else "b")], 7) for c, k in v["counts"]]; spare = ["SKIPPED", "QUEUED"]
@@ -657,7 +659,7 @@ def screen(v, width, height=None, art=True):
     if t:                                                  # time used, not progress: the CLI reports nothing until it exits
         pct = f"{100 * t[0] // t[1]}%"; left = [("TIME USED: ", "grey")] + time_tiles(*t, max(1, (room - 12 - len(pct)) // 2))
         fields2 = left + [(" " * (room - size(left) - len(pct)), ""), (pct, "b")]
-    else: fields2 = [] if cur else [now_]                  # a session without a known limit has no bar: a limit is never made up
+    else: fields2 = []                                     # the row stays, so nothing moves; without a limit there is no bar, and none is made up
 
     # The table: fixed columns, so they don't move with the states and notes; a narrow one gives its room to the notes.
     names = dict(line="LINE", state="STATE", try_="TRY", miner="MINER", max="MAX FLOP", took="TOOK", tokens="TOKENS")
@@ -685,7 +687,7 @@ def screen(v, width, height=None, art=True):
     def words(d): return [(x, STATE.get(x, "").lower()) for x in re.split("(" + "|".join(STATE) + ")", d) if x]
     def event(x):                                          # what happened, then the figures, or the error code and the CLI's words
         what, sign, rest = re.match(r"(.*?)(?:([,:]) (.*))?$", x, re.S).groups()
-        if sign != ":": return [(what, "")] + ([("  ·  ", "rule"), (rest, "grey")] if rest else [])
+        if sign != ":": return [(what, "")] + ([("  ·  ", "dot"), (rest, "grey")] if rest else [])
         code, words_ = re.match(r"(?:([A-Z]+(?:_[A-Z0-9]+)+)(?:: |$))?(.*)", rest, re.S).groups()
         return [(what, "")] + ([("  " + code, "RED")] if code else []) + ([(f'  "{words_}"', "grey")] if words_ else [])
     each = [[(m + "    ", "")] + words(d) for m, d in v["miners"]] or [none]
@@ -694,34 +696,34 @@ def screen(v, width, height=None, art=True):
     if height: each += [[]] * (6 - len(each)); log_ += [[]] * (5 - len(log_))          # their full height from the start: nothing moves later
 
     def build(lvl, n):
-        one = [[]] if lvl < 7 else []; gap = [[], []] if not lvl else one; air = [[]] if lvl < 2 else []; inset = [[]] if not lvl else []
-        o = head(lvl < 8) + ([line] if lvl < 8 else []) + one + metrics + gap
-        if lvl < 9:
-            st = "edge" if cur else "rule"
-            o += [[("╭─ ", st), (f" {title} ", title_st), (" " + "─" * (W - 7 - len(title)) + "╮", st)]]
-            o += frame(air + fields + air + [fields2] + air, st) + [edge("╰", "╯", st)] + one
+        keep = [[]] if lvl < 12 else []; one = [[]] if lvl < 8 else []; gap = [[], []] if not lvl else one
+        air = [[]] if lvl < 2 else []; inset = [[]] if not lvl else []
+        o = head(lvl < 9) + keep + ([line, []] if lvl < 7 else []) + metrics + gap
+        if lvl < 11:
+            o += [[("╭─ ", BORDER), (f" {title} ", title_st), (" " + "─" * (W - 7 - len(title)) + "╮", BORDER)]]
+            o += frame(air + fields + air + ([fields2] if lvl < 10 else []) + air) + [edge("╰", "╯")] + one
         more = [[(f"... {len(body) - n} more line{'s' if len(body) - n > 1 else ''}", "grey")]] if n < len(body) else []
-        o += [edge("╭", "╮")] + frame([labels], "rule") + [edge("├", "┤")] + frame(inset + body[:n] + more + inset, "rule")
-        if lvl < 9: o += [edge("├", "┤")]
-        o += frame(held + (foot if lvl < 6 else [counts + [("  ·  ", "grey"), (v["progress"], "")]]), "rule") + [edge("╰", "╯")] + gap
+        o += [edge("╭", "╮")] + frame([labels]) + [edge("├", "┤")] + frame(inset + body[:n] + more + inset)
+        if lvl < 8: o += [edge("├", "┤")]
+        o += frame(held + (foot if lvl < 6 else [counts + [("  ·  ", "dot"), (v["progress"], "")]])) + [edge("╰", "╯")] + (gap or keep)
         if lvl < 4: o += [rule("RECENT MINERS", "one session at a time, not parallel lanes")] + (each if lvl < 2 else joined) + gap
         if lvl < 5: o += [rule("LOG", "from the ledger")] + log_ + gap
         o += [rule("INFO")] + [[("• ", "grey")] + crop(ps, W - 2) for ps, standing in v["info"]
                                if lvl < 3 or not standing and (lvl < 6 or not ps[0][0].startswith("last event "))]
-        if v["key"]: o += (one + [line] if lvl < 6 else one) + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
+        if v["key"]: o += (keep + [line] if lvl < 6 else []) + 2 * keep + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
         return o
     total = len(body); n = min(total, 40); lvl = 0
     if height:
-        for lvl in range(10):
+        for lvl in range(13):
             room_ = height - len(build(lvl, 0)) + 1        # build(.., 0) already counts a "more lines" row
-            if room_ >= min(total, 4): break
+            if room_ >= min(total, 4 if lvl < 8 else 3): break
         n = min(n, room_ if room_ >= total else max(1, room_ - 1))
     return [crop(ps, W) for ps in build(lvl, n)]
 
 ASCII = str.maketrans({"─": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~",
                        "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "├": "+", "┤": "+"})
-SGR = {"b": "1", "white": "39", "grey": "2", "rule": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "red": "31", "RED": "1;31",
-       "edge": "36", "tile": "2", "chip": "7", "badge": "30;42", "warn": "30;43", "session": "30;46"}
+SGR = {"b": "1", "white": "39", "grey": "2", "dot": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "red": "31", "RED": "1;31",
+       "tile": "2", "chip": "7", "badge": "30;42", "warn": "30;43", "session": "30;46"}
 def plain(v, width=100, height=None, color=False):
     """The same screen as ASCII lines; with color, SGR styles only repeat what the words already say."""
     out = []
@@ -732,7 +734,7 @@ def plain(v, width=100, height=None, color=False):
 
 class Region:
     """A block redrawn in place at the bottom of the terminal about once a second (stdlib; like Rich's Live). While it
-    is up, whole lines printed to stdout appear above it, so `run --live` keeps its normal log lines."""
+    is up, whole lines printed to stdout appear above it: `run --live` prints what the view doesn't show."""
     def __init__(self, frame, interval=1.0):
         self.frame, self.interval, self.out = frame, interval, sys.stdout
         self.n, self.buf, self.last, self.lock, self.done = 0, "", [], threading.RLock(), threading.Event()
@@ -780,6 +782,8 @@ class SafeOut:
     def write(self, s): return self._do("write", s)
     def flush(self): return self._do("flush")
     def __getattr__(self, k): return getattr(self.real, k)
+_drawn = {"ok": True}                                      # False while the view can't be drawn
+def view_on_screen(): return isinstance(sys.stdout, SafeOut) and not sys.stdout.failed and _drawn["ok"]
 
 class Keys:
     """Single keypresses from a terminal stdin (cbreak: no echo, Ctrl-C still works); without one, just a sleep."""
@@ -815,10 +819,14 @@ def rich_ui():
 def live_view(path, plain_only, mode):
     """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
     ui = None if plain_only else rich_ui()
-    if ui: return ui.live(lambda w, h: screen(view(snapshot(path), mode), w - 1, h - 1), mode)
+    def drawn(draw):
+        try: out = draw(view(snapshot(path), mode))
+        except Exception: _drawn["ok"] = False; raise
+        _drawn["ok"] = True; return out
+    if ui: return ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1)), mode)
     def frame():
         w, h = shutil.get_terminal_size((100, 40))
-        return plain(view(snapshot(path), mode), w, h - 1, color_ok())[:max(1, h - 1)]
+        return drawn(lambda v: plain(v, w, h - 1, color_ok()))[:max(1, h - 1)]
     return Region(frame)
 
 def cmd_watch(a):
@@ -855,7 +863,7 @@ def main():
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
-    r.add_argument("--live", action="store_true", help="in a terminal, keep the read-only live view under the log lines")
+    r.add_argument("--live", action="store_true", help="in a terminal, show the run in the read-only live view; only what it doesn't show is printed")
     r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")
     sp.add_parser("status")
     w = sp.add_parser("watch", help="read-only live view of a ledger; no network, spends nothing")

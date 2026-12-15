@@ -116,6 +116,7 @@ ledger with made-up miners. `watch` shows `READ-ONLY: SPENDS NOTHING` instead of
 
 ```
 floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
+
 ----------------------------------------------------------------------------------------------------
 
 SETTLED MAX                   CAP                              POOL                           FEE

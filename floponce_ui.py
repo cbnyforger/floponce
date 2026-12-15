@@ -10,18 +10,18 @@ from rich.live import Live
 from rich.text import Text
 
 # The designer's palette, on its own dark background, so it looks the same in a light and a dark terminal. A terminal with 256
-# colours gets the closest ones by eye (Rich's own rounding turns the grey rules teal and the text light blue). One with 16
+# colours gets the closest ones by eye (Rich's own rounding turns the text light blue). One with 16
 # keeps its own colours and background, and no bold on a colour: many terminals brighten that until it can't be read.
-NAMES = ("bg", "text", "white", "grey", "rule", "cyan", "amber", "green", "edge", "tile", "red")
-PALETTE = {"truecolor": dict(zip(NAMES, ("#0a0e13", "#e9ecf1", "#f5f5f7", "#8593a3", "#2a3542", "#00b4d8", "#f2b544", "#6cc04a", "#065062", "#56687b", "#f07178"))),
-           "256": dict(zip(NAMES, (f"color({n})" for n in (233, 255, 231, 246, 237, 38, 221, 113, 23, 241, 210)))),
-           "standard": dict(zip(NAMES, ("black", "default", "default", "bright_black", "bright_black", "cyan", "yellow", "green", "cyan", "bright_black", "red")))}
+NAMES = ("bg", "text", "white", "grey", "dot", "cyan", "amber", "green", "tile", "red")
+PALETTE = {"truecolor": dict(zip(NAMES, ("#0a0e13", "#e9ecf1", "#f5f5f7", "#8593a3", "#2a3542", "#00b4d8", "#f2b544", "#6cc04a", "#56687b", "#f07178"))),
+           "256": dict(zip(NAMES, (f"color({n})" for n in (233, 255, 231, 246, 237, 38, 221, 113, 241, 210)))),
+           "standard": dict(zip(NAMES, ("black", "default", "default", "bright_black", "bright_black", "cyan", "yellow", "green", "bright_black", "red")))}
 def styles(system):
     """Style names of screen() -> Rich styles for one colour system, and the style of the whole area."""
     c = PALETTE.get(system) or PALETTE["standard"]; on = "default" if c["bg"] == "black" else c["bg"]
     bold = "" if c["bg"] == "black" else "bold "
     s = {"": c["text"], "b": f"bold {c['text']}", "CYAN": bold + c["cyan"], "AMBER": bold + c["amber"], "RED": bold + c["red"]}
-    s.update({k: c[k] for k in ("white", "grey", "rule", "cyan", "amber", "edge", "tile", "red")})
+    s.update({k: c[k] for k in ("white", "grey", "dot", "cyan", "amber", "tile", "red")})
     s.update({k: f"{bold}{c['bg']} on {c[k2]}" if bold or k != "chip" else "reverse" for k, k2 in (("badge", "green"), ("chip", "grey"), ("warn", "amber"), ("session", "cyan"))})
     return s, f"{c['text']} on {on}"
 STYLE = {system: styles(system) for system in PALETTE}
@@ -42,10 +42,10 @@ def frame(get_lines, console):
     return render(lines, system, margin)
 
 def live(get_lines, mode):
-    """Live display under the prompt. For `run --live` it takes over stdout and stderr, so the log lines print above it."""
+    """Live display under the prompt. For `run --live` it takes over stdout and stderr, so the lines the view doesn't show print above it."""
     console = Console(file=sys.stdout)                     # the terminal itself, whatever later wraps sys.stdout
     def get():
         try: return frame(get_lines, console)
         except Exception as e: return Text(f"floponce view: {type(e).__name__}", style="bold red")   # never stops a run
-    return Live(get_renderable=get, console=console,
+    return Live("", get_renderable=get, console=console,   # with a first renderable Live draws at once, not after a second
                 refresh_per_second=1, transient=False, redirect_stdout=mode == "live", redirect_stderr=mode == "live")
