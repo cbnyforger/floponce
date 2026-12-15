@@ -131,7 +131,8 @@ python3 floponce.py                            # bare, in a terminal, with an ex
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
   `TERM=dumb` are respected.
 
-Every state has the same layout, and the panels keep their place from session to session.
+Every state has the same layout, and the panels keep their place from session to session: the run's figures, the lines of the
+job, `STATUS` (what is true now), `RECENT MINERS`, `LOG`, and `INFO` (what the figures mean).
 
 What the labels mean:
 
@@ -144,25 +145,28 @@ What the labels mean:
   cost less. The chain has the real figures.
 - **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
-- **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
-  `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
-  appear only while a session runs. After the run it shows how many lines ended in each state. The sentence that explains
-  the state, with the time it has lasted, is in `INFO`. Only the wait for the wallet is said in the card's own header.
-  While the run waits, the card's border is orange.
-- **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
-  session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
-  + 600 s), not progress. `■` is the time used so far, `□` the time left (without Rich: `#` and `.`).
-- **`LINES`**: one tile per line of the job file (at most 40): `■` finished or in session, `□` queued or refused.
+- **`MODEL` and `DB`**: the model the run buys, and the file name of its ledger.
+- **The table** has the lines in the order of the job file: what is finished, the line in session, then what is `queued`.
+  When they don't all fit, it keeps the current line in sight and says how many are hidden above and below it.
+- **The expanded row**: the line in session has a second row, with the time the session was `OPENED`, its `ESCROW CAP`,
+  `LIMIT` and `TIME USED`. While the run waits for the wallet, for offers or for a lower fee, that row says what it waits
+  for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
+- **`LIMIT 2:12 / 30:00`**: the time used and the official CLI's time limit (`--duration` + 600 s). It is the limit for one
+  session of one line, not for the run: it starts again for each line and each try.
+- **`TIME USED`**: the same as tiles: `■` is the time used so far, `□` the time left (without Rich: `#` and `.`). It is not
+  progress: the CLI reports nothing while a session runs (open, serve and settle are one step).
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
+- **`STATUS`** begins with **`LIVE`**, **`STALE`** or **`DONE`**: the run's process is alive (its pid and start time match the
+  ledger), gone without a stop record (a crash or a kill), or stopped, with the reason. Under it are the time of the last
+  event, what the run does now, and how many lines ended in each state.
 - **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
-  wallet's channels, then `resolve` each line.
-- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
-- **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
-  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
+  wallet's channels, then `resolve` each line. If a stopped or STALE run left held lines, STATUS names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 117 columns and 69 rows. A smaller terminal gets a tighter one. A narrow one leaves out the
-  TOKENS and TOOK columns, and below 84 columns the logo. A short one leaves out the spacing, the notes, RECENT MINERS,
-  LOG, the logo, the tiles and, last, the first card. In 24 rows a run still has the card, the table, `INFO` and the key.
+- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
+- The full layout needs about 90 columns, and about 60 rows for a job of 8 lines. A narrower terminal leaves out the TOKENS
+  and TOOK columns and part of the expanded row. A shorter one leaves out, in this order, part of the spacing, `INFO`,
+  `RECENT MINERS`, `LOG`, and parts of `STATUS`. In 24 rows a run still has its figures, the table with the expanded row,
+  `STATUS` and the keys.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
 
@@ -176,9 +180,10 @@ terminal settings can still change it:
 - **iTerm2**: Settings > Profiles > Colors > Minimum contrast, at 0.
 - **Colours look rough**: the terminal says it has only 256 or 16 colours. Check `echo $COLORTERM`: it should print
   `truecolor`. ssh and tmux often drop it; the macOS Terminal app may not support it.
-- **Font**: the design uses JetBrains Mono. Any monospace font works; the size of the tiles and icons depends on it.
-- **Icons**: `FLOPONCE_ICONS=nerd` uses the design's own shapes and needs a Nerd Font in the terminal.
-  `FLOPONCE_ICONS=none` leaves them out.
+  With 256 colours the expanded row has a grey background, with 16 colours none.
+- **Font**: the design uses JetBrains Mono. Any monospace font works; the size of the tiles and the clock depends on it.
+- **The clock's icon**: `FLOPONCE_ICONS=nerd` uses the design's own shape and needs a Nerd Font in the terminal.
+  `FLOPONCE_ICONS=none` leaves it out.
 
 ## A `floponce` command
 

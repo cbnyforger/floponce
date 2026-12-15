@@ -16,13 +16,17 @@ NAMES = ("bg", "text", "white", "grey", "dot", "cyan", "amber", "green", "tile",
 PALETTE = {"truecolor": dict(zip(NAMES, ("#0a0e13", "#e9ecf1", "#f5f5f7", "#8593a3", "#2a3542", "#00b4d8", "#f2b544", "#6cc04a", "#56687b", "#f07178"))),
            "256": dict(zip(NAMES, (f"color({n})" for n in (233, 255, 231, 246, 237, 38, 221, 113, 241, 210)))),
            "standard": dict(zip(NAMES, ("black", "default", "default", "bright_black", "bright_black", "cyan", "yellow", "green", "bright_black", "red")))}
+# The tint behind the line in session (@run) and the one that waits (@wait): the cyan and the orange at 16%. 256 colours have no such dark
+# tint, only a dark grey, and 16 colours have neither: there the connector shows what belongs together.
+TINT = {"truecolor": {"run": "#082933", "wait": "#2f291b"}, "256": {"run": "color(236)", "wait": "color(236)"}, "standard": {"run": "", "wait": ""}}
 def styles(system):
     """Style names of screen() -> Rich styles for one colour system, and the style of the whole area."""
-    c = PALETTE.get(system) or PALETTE["standard"]; on = "default" if c["bg"] == "black" else c["bg"]
+    system = system if system in PALETTE else "standard"; c = PALETTE[system]; on = "default" if c["bg"] == "black" else c["bg"]
     bold = "" if c["bg"] == "black" else "bold "
     s = {"": c["text"], "b": f"bold {c['text']}", "CYAN": bold + c["cyan"], "AMBER": bold + c["amber"], "RED": bold + c["red"]}
     s.update({k: c[k] for k in ("white", "grey", "dot", "cyan", "amber", "tile", "red")})
-    s.update({k: f"{bold}{c['bg']} on {c[k2]}" if bold or k != "chip" else "reverse" for k, k2 in (("badge", "green"), ("chip", "grey"), ("warn", "amber"), ("session", "cyan"))})
+    s.update({k: f"{bold}{c['bg']} on {c[k2]}" if bold or k != "chip" else "reverse" for k, k2 in (("badge", "green"), ("chip", "grey"), ("warn", "amber"))})
+    s.update({f"{k}@{name}": f"{st} on {tint}" if tint else st for name, tint in TINT[system].items() for k, st in list(s.items()) if "reverse" not in st and " on " not in st})
     return s, f"{c['text']} on {on}"
 STYLE = {system: styles(system) for system in PALETTE}
 

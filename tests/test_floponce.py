@@ -314,9 +314,9 @@ class T(unittest.TestCase):
         p = self.start_sleeping_run()
         try: out = self.tool("watch", "--db", self.db).stdout
         finally: p.kill(); p.communicate(timeout=20)
-        self.assertIn("LIVE (pid ok)", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
+        self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
-        self.assertIn(" IN SESSION ", out); self.assertRegex(out, r"TIME USED: # (\. )+ +0%"); self.assertIn(" / 30:00 ", out)
+        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   TIME USED: #( \.)+ ")
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -368,7 +368,7 @@ class T(unittest.TestCase):
                 time.sleep(1.5); seen.append(self.calls()); os.rmdir(lock)      # the view redraws once a second
             t = threading.Thread(target=free); t.start(); rc, out = self.live_run("ok", "--wallet-lock", lock, *extra); t.join()
             self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
-            self.assertRegex(out, r"WAITING: another program is using this wallet; starts when it finishes \((◷ )?0:0\d\) -*─*[+╮]"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
+            self.assertRegex(out, r"WAITING: another program is using this wallet; starts when it finishes \((◷ )?0:0\d\) +[+┘]"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
             self.assertFalse(os.path.exists(lock))
     def test_the_wallet_wait_is_printed_only_without_the_live_view(self):
         line = r"\d\d:\d\d:\d\d the wallet is in use by another program; waiting up to 0:03"; lock = os.path.join(self.d, "w.lock"); os.mkdir(lock); self.one_line()
@@ -460,7 +460,7 @@ class T(unittest.TestCase):
             p.send_signal(sig); p.communicate(timeout=20); self.assertEqual(p.returncode, rc); self.assertTrue(self.gone(pid), sig)
             self.assertFalse(os.path.exists(lock), sig); self.assertEqual(self.states(), [("l0", "opening")])
         [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
-        t = self.term("--wallet-lock", lock, "--plain", mode="sleep"); t.until("IN SESSION"); self.wait_file(pid); t.kill(signal.SIGTERM)      # the same with the live view
+        t = self.term("--wallet-lock", lock, "--plain", mode="sleep"); t.until(" in session on "); self.wait_file(pid); t.kill(signal.SIGTERM)      # the same with the live view
         self.assertEqual(t.end(), (143, t.before)); self.assertTrue(self.gone(pid)); self.assertFalse(os.path.exists(lock))
     def test_nothing_of_the_cli_is_left_after_the_time_limit(self):
         import time
@@ -481,7 +481,7 @@ class T(unittest.TestCase):
         t = self.term("--wallet-lock", lock, "--plain"); s = t.until(r"c  clear the log"); self.assertNotIn("the wallet  ", s); t.type(b"k")
         self.assertNotIn("k asks", t.until(r"another program is using this wallet; starts when it finishes \(0:0[2-9]\)")); cpu = self.cpu(t.pid); time.sleep(1); self.assertLess(self.cpu(t.pid) - cpu, 0.5)
         os.rmdir(lock); self.assertEqual(t.end()[0], 0)
-        t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, "--plain", mode="sleep"); t.until("IN SESSION"); t.type(b"k"); s = t.until(r"(?s)(TIME USED.*){3}")
+        t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, "--plain", mode="sleep"); t.until(" in session on "); t.type(b"k"); s = t.until(r"(?s)(TIME USED.*){3}")
         self.assertNotRegex(s, "for the wallet"); t.type(b"\x03"); self.assertEqual(t.end()[0], 130); self.assertFalse(os.path.exists(ask))
         os.mkdir(lock); os.chmod(self.d, 0o500)                       # the folder can't be written any more: say so, and go on waiting
         try: keys = load_tool().Keys(ask); keys.ask.set(); self.assertEqual(keys.request(), "could not ask the other program (PermissionError)")
@@ -520,7 +520,7 @@ class T(unittest.TestCase):
             t = self.term(*extra); self.assertEqual(t.end(), (0, t.before)); self.assertIn(b"\x1b[?25h", t.raw)                 # the normal end
             for how, rc in (("ctrl-c", 130), ("error", 1), (signal.SIGTERM, 143), (signal.SIGHUP, 129), ("waiting", 143)):
                 if how == "waiting": os.mkdir(lock)
-                t = self.term(*extra, *(("--wallet-lock", lock) if how == "waiting" else ()), mode="sleep"); t.until("WAITING" if how == "waiting" else "IN SESSION"); t.until("clear the log")
+                t = self.term(*extra, *(("--wallet-lock", lock) if how == "waiting" else ()), mode="sleep"); t.until("WAITING" if how == "waiting" else " in session on "); t.until("clear the log")
                 self.assertTrue(t.cbreak(), how)                       # no echo, no Enter needed, and Ctrl-C still a signal
                 if how == "ctrl-c": t.type(b"\x03")
                 elif how == "error":                                  # the ledger breaks under the run
@@ -669,60 +669,145 @@ class V(unittest.TestCase):
         return self.f.view(dict(snap, now=9000 + used), mode)
     def session(self, used=132, mode="live", lines=8): return self.state("session", mode, lines, used)
     def text(self, v, w=112, h=None): return ["".join(t for t, _ in ps) for ps in self.f.screen(v, w, h)]
+    LIVE = ("starting", "offers", "wallet", "pool", "fee", "session", "between", "dry")
+    def sections(self, s):
+        """The rows under each section's rule, without the blank ones."""
+        out = {}; at = None
+        for l in s:
+            if l.startswith("── ") or l.startswith("-- "): at = l[3:].split("  ")[0].split(" ─")[0].split(" --")[0]; out[at] = []
+            elif set(l.strip()) & set("─-") and not set(l.strip()) - set("─-"): at = None
+            elif at and l.strip(): out[at].append(l)
+        return out
+    def table(self, s): i = next(i for i, l in enumerate(s) if l[:1] in "╭"); return s[i:next(j for j, l in enumerate(s) if l[:1] == "╰") + 1]
     def test_every_state_shows_every_field_of_the_view(self):
         for name, (_, _, title) in self.STATES.items():
             for mode, badge in (("live", "PAID RUN"), ("watch", "READ-ONLY: SPENDS NOTHING")):
-                v = self.state(name, mode); out = "\n".join(self.text(v)); squeezed = " ".join(out.split())
-                self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry")
-                self.assertIn("╭─  WAITING: another program is using this wallet; starts when it finishes (◷ 1:24) ─" if name == "wallet" else f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
-                want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())]
-                want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [x for m in v["miners"] for x in m]
+                v = self.state(name, mode); s = self.text(v); out = "\n".join(s); squeezed = " ".join(out.split()); at = (name, mode); self.assertEqual(self.f.doing(v), title)
+                self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, s[0]); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry"); self.assertTrue(s[0].endswith("◷ " + v["clock"]))
+                figures = " ".join(" ".join(s[3:5]).split()); self.assertEqual(s[3].split(), "SETTLED MAX CAP POOL FEE MODEL DB".split())
+                for x in [f"{val} {unit}".strip() for _, val, unit, _ in v["metrics"]] + [v["model"], v["db"]]: self.assertIn(x, figures, at)
+                want = [self.f.shown(", ".join(t for t, _ in v["counts"])), v["progress"], " ".join(v["key"] or ())] + [x for m, d in v["miners"] for x in (m, d)]
                 want += [w for _, _, t in v["log"] for w in re.split(r"[:,] ", t, maxsplit=0 if ": " in t else 1)]          # the same words, with the designer's signs
-                want += [self.f.said("".join(t for t, _ in ps)) for ps, _ in v["info"] if name != "wallet" or ps[0][1] != "amber"]
-                for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
-                for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
+                for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']} {r['max']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
+                for x in want: self.assertIn(" ".join(x.split()), squeezed, at)
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
-        for name in self.STATES.keys() - {"wallet"}:                  # the state line is said once, in INFO
-            v = self.state(name); said = next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
-            for out in ("\n".join(self.text(v)), "\n".join(self.f.plain(v, 113))):
-                for part in (self.f.said(said), said.split(": ", 1)[-1]): self.assertEqual(out.count(self.f.said(part)), 1 if part != "settled" else out.count(part), (name, part))
-        for w, h in ((60, 16), (80, 23), (112, 29), (112, None)):
-            for out in ("\n".join(self.text(self.state("wallet"), w, h)), "\n".join(self.f.plain(self.state("wallet"), w + 1, h))):
-                self.assertEqual((out.count("WAITING"), len(re.findall("another program is using this wallet|wallet in use", out)), len(re.findall(r"\((?:◷ )?1:24\)", out))), (1 if h != 16 else 0, 1, 1), (w, h))
-        self.assertRegex("\n".join(self.text(self.state("capped"))), r"│   SETTLED +HELD +FAILED +REFUSED +SKIPPED +QUEUED +│\n│   1 +1 +1 +1 +1 +3 +│")
+    def test_status_says_what_is_true_now_and_info_what_the_figures_mean(self):
+        says = {"starting": "starting", "offers": "between sessions: reading signed offers", "session": "line-1 in session on 5MinerAb: 2:12 of 30:00", "between": "between sessions: last session settled",
+                "dry": "dry run: would open on 5MinerAb, escrow 0.9", "capped": "DONE: cap of 4 opened sessions reached (", "finished": "DONE: end of the job file (", "stale": "STALE: the run (pid ", "none": "no run status in this ledger"}
+        for name, (_, _, title) in self.STATES.items():
+            for mode in ("live", "watch"):
+                v = self.state(name, mode); s = self.text(v); sec = self.sections(s); out = "\n".join(s); at = (name, mode); status, info = sec["STATUS"], sec["INFO"]
+                self.assertEqual(list(sec), ["STATUS", "RECENT MINERS", "LOG", "INFO"]); self.assertIn("── STATUS  this run ─", out); self.assertTrue(status[0].startswith("● "), at)
+                alive = name in self.LIVE; self.assertEqual((status[0] == "● LIVE  pid ok", out.count("LIVE"), out.count("pid ok")), (alive, int(alive), int(alive)), at)
+                if name in says: self.assertEqual(sum(says[name] in l for l in status), 1, at); self.assertEqual(out.count(says[name]), 1, at)
+                if name in ("wallet", "pool", "fee"): self.assertEqual(out.count(self.STATES[name][1].split(" (1:24)")[0]), 1, at); self.assertFalse(any("waiting 120 s" in l for l in status), at)     # the table says it
+                self.assertEqual(any(l.startswith("• last event ") for l in status), name != "capped", at); self.assertTrue(all(re.match(r"[●•] ", l) for l in status), at)
+                want = ["• SETTLED MAX is the offer minimum, not a receipt", "• CAP counts failed and held lines"]
+                if alive and name != "dry": want += ["• one step: open + serve + settle; no progress until the CLI exits", "• a line in session stays HELD until resolve"]
+                self.assertEqual(info, want, at); self.assertEqual(out.count("no progress until the CLI exits"), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), {"dry": 0, "starting": 1}.get(name, 1 + alive), at)
+        done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", stop_reason="end of the job file", cap=2, tries=3, updated_ts=190)))
+        self.assertEqual("\n".join(self.text(done)).count(self.f.clock(190)), 1)                       # DONE has the time of the last event
+        for w, h in ((112, 30), (79, 39), (79, 23)):                                                  # without INFO the sentence says it, if it fits whole
+            s = "\n".join(self.text(self.session(), w, h)); self.assertNotIn("── INFO", s); self.assertEqual(s.count("no progress until the CLI exits"), 1)
+        for w, sep in ((132, r"  ·  "), (112, r"\n• ")):
+            self.assertRegex("\n".join(self.text(self.state("capped"), w)), rf"(?m)^• HELD: line-3: a new run skips these lines until you resolve them{sep}up to 1.0 FLOP at risk: check the wallet's channels$")
     def test_every_state_fits_the_terminal(self):
         for name, (_, _, title) in self.STATES.items():
             for mode, lines in (("live", 1), ("live", 8), ("watch", 60)):
                 v = self.state(name, mode, lines)
-                for w in (60, 61, 72, 80, 100, 112, 160, 200):
-                    for h in (16, 20, 23, 30, 40, 52, 60, None):
+                for w in (40, 60, 79, 80, 95, 99, 112, 131, 200):
+                    for h in (16, 20, 23, 29, 39, 48, 59, None):
                         s = self.text(v, w, h); W = min(w, 132); at = (name, mode, lines, w, h); text = "\n".join(s)
                         if h: self.assertLessEqual(len(s), h, at)
                         self.assertLessEqual(max(map(len, s)), W, at)
                         for l in s:
                             if l[:1] in tuple("│╭╰├"): self.assertEqual((len(l), l[-1]), (W, dict(zip("│╭╰├", "│╮╯┤"))[l[0]]), at)
-                        musts = [v["badge"][0], self.f.said(next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event ")))[:30]]   # the state line, whatever else goes
-                        card = (h or 60) >= 23 + (mode == "watch")               # 23 rows are drawn in a 24-row terminal: `run --live` keeps the card there
-                        if name == "wallet" and card: musts[1] = "WAITING: another program is using this wallet (◷ 1:24)" if w >= 61 else "WAITING: wallet in use (◷ 1:24)"
-                        if name == "wallet" and w >= 87 and card: musts[1] = "WAITING: another program is using this wallet; starts when it finishes (◷ 1:24)"
-                        if card and name != "wallet": musts.append(f" {title} ")
-                        if any(r["state"] == "HELD" for r in v["rows"]): musts += ["■ HELD", "line-3", "HELD: ", " FLOP at risk: check ", "resolve"]
-                        if name == "wallet": self.assertEqual(len(re.findall(r"\((?:◷ )?1:24\)", text)), 1, at); musts[1:2] = musts[1:2] if card else []
+                        held = any(r["state"] == "HELD" for r in v["rows"]); musts = [v["badge"][0]] + [v["clock"]] * (w >= 60) + ["HELD: "] * held + [" FLOP at risk: check "] * held
+                        musts.append({"DONE": "● DONE: ", "STALE": "● STALE: the run", "NO RUN STATUS": "● no run status"}.get(title, "● LIVE"))
+                        if w >= 79 and h != 16: musts.append("SETTLED MAX")
+                        if title == "IN SESSION": musts += ["└ ", " / 30:00", "• line-1 in session on "]; self.assertRegex(text, r"│ +line-1 +■ in session .*│\n(│ +│ +│ +│\n)?│ +└ .*LIMIT 2:12 / 30:00 .*┘ +│", at)
+                        if title == "WAITING": self.assertRegex(text, r"│ +line-1 +□ waiting .*│\n(│ +│ +│ +│\n)?│ +└ WAITING: .*┘ +│", at)
+                        if title not in ("IN SESSION", "WAITING"): self.assertNotIn("└", text, at)
                         for must in musts: self.assertIn(must, text, at)
-                        if card: self.assertEqual("IN SESSION" in text, name == "session", at)
                         p = self.f.plain(v, w + 1, h, color=True); self.assertTrue("".join(p).isascii()); self.assertLessEqual(len(p), h or len(s), at)
+                        if v["key"] and (h or 99) >= 23: self.assertEqual((s[-3:-1], bool(s[-4])), (["", ""], True), at)             # exactly two empty rows above the keys
+    def long_run(self, at, lines=60, name="session"):
+        """view() of a long job file: the lines before number `at` are settled, `at` is in session, the others are queued."""
+        st = dict(phase="in_session", note="x", pid=os.getpid(), started_ts=1, updated_ts=9000, line=f"job-{at}", miner="5MinerAb", cap=99, tries=3, pool=9, fee=1, max_fee=50, duration=1200, model="qwen/qwen3-14b",
+                  lines=json.dumps([{"id": f"job-{i}", "guard": None} for i in range(1, lines + 1)]))
+        atts = [dict(line=f"job-{i}", ts=1000 + i * 10, end_ts=1005 + i * 10) for i in range(1, at)] + [dict(line=f"job-{at}", state="opening", ts=9000, end_ts=None, completion_tokens=None)]
+        if name == "between": atts[-1] = dict(line=f"job-{at}", ts=9000, end_ts=9100); st.update(phase="between", note="settled: settled")
+        if name == "done": atts = [dict(line=f"job-{i}", ts=1000 + i * 10, end_ts=1005 + i * 10) for i in range(1, lines + 1)]; st.update(phase="stopped", stop_reason="end of the job file")
+        return self.f.view(dict(self.snap(atts, st, live="DONE" if name == "done" else "LIVE"), now=9132), "live")
+    def test_lines_keep_the_order_of_the_job_file_and_the_running_one_stays_in_sight(self):
+        for lines in (1, 3, 8, 60):
+            for at in sorted({1, 2, lines // 2, lines - 1, lines} & set(range(1, lines + 1))):
+                for name in ("session", "between", "done"):
+                    v = self.long_run(at, lines, name); self.assertEqual([r["i"] for r in v["rows"]] == sorted(r["i"] for r in v["rows"]), lines == 1 or at == 1 and name != "done")        # view() sorts by state
+                    for w in (79, 112):
+                        for h in (23, 29, 39, 59, None):
+                            t = self.table(self.text(v, w, h)); ids = [int(x) for x in re.findall(r"(?m)^│ +job-(\d+) ", "\n".join(t))]; where = (lines, at, name, w, h)
+                            self.assertEqual(ids, list(range(ids[0], ids[0] + len(ids))), where); self.assertGreaterEqual(len(ids), min(lines, 3), where)
+                            hidden = lines - len(ids); more = [l.strip("│ ") for l in t if "more line" in l]; above, below = ids[0] - 1, lines - ids[-1]
+                            self.assertEqual(more, [f"... {hidden} more line{'s' if hidden > 1 else ''}" + (f": {above} above, {below} below" if above and below else " above" if above else "")] if hidden else [], where)
+                            if name == "done": self.assertIn(lines, ids, where); continue                          # after the run: where it stopped
+                            self.assertIn(at, ids, where); i = next(i for i, l in enumerate(t) if f" job-{at} " in l)
+                            if name == "session": self.assertTrue(any("└ OPENED" in l for l in t[i + 1:i + 3]), where)
+                            if lines == 60 and h and 1 < at < 60: self.assertTrue(ids[0] < at < ids[-1], where)     # what came before it, and what comes next
+        v = self.long_run(3, 8, "done"); v["rows"][-1]["state"] = "HELD"; long = self.long_run(30, 60, "done"); next(r for r in long["rows"] if r["line"] == "job-9")["state"] = "HELD"
+        self.assertIn("■ HELD", "\n".join(self.text(long, 112, 39)))                                        # or what needs a look
     def test_panels_keep_their_place_between_sessions(self):
         frame = lambda s: [(i, l[:1]) for i, l in enumerate(s) if l[:1] in tuple("╭╰├") or l.startswith("──")]; heads = lambda s: [(i, l) for i, l in enumerate(s) if "MINER  " in l and "LINE" in l]
-        for lines in (6, 8, 60):
-            for w in (60, 80, 100, 112, 200):
-                for h in (16, 23, 30, 40, 52, 60):
+        for w in (60, 80, 100, 112, 200):
+            for h in (*range(16, 64, 4 if w == 80 else 7), 24, 33, None):
+                for lines in (6, 8, 60):
                     a = self.text(self.state("session", lines=lines), w, h)
-                    for name in ("between", "offers", "wallet", "pool", "fee"):
-                        b = self.text(self.state(name, lines=lines), w, h); at = (name, lines, w, h)
-                        if name == "wallet":                              # its sentence is in the card, so only INFO gets shorter, and what is below it
-                            info = next(i for i, l in enumerate(a) if l.startswith("── INFO")); above = lambda s: [x for x in frame(s) if x[0] < info]
-                            self.assertEqual((above(a), heads(a)), (above(b), heads(b)), at); self.assertLessEqual(len(b), len(a), at)
-                        else: self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
+                    for name in ("between", "offers"):
+                        b = self.text(self.state(name, lines=lines), w, h); self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), (name, lines, w, h))
+                    for name in ("wallet", "pool", "fee"):             # the table has the sentence, so STATUS has a row less
+                        b = self.text(self.state(name, lines=lines), w, h); n = len(a) - len(b); self.assertIn(n, (0, 1), (name, lines, w, h)); k = next(i for i, l in enumerate(a) if l[:1] == "╰") + 1; self.assertEqual((frame(a[:k + 4]), heads(a)), (frame(b[:k + 4]), heads(b)), (name, lines, w, h))
+                for at in (1, 2, 30, 59, 60):                          # (after the first sessions LOG still gets longer)
+                    a, b = (self.text(self.long_run(at, 60, name), w, h) for name in ("session", "between")); k = next((i for i, l in enumerate(a) if l.startswith("── LOG")), len(a)) + 1 if at < 3 else None
+                    self.assertEqual(frame(a[:k]), frame(b[:k]), (at, w, h))
+    def test_the_line_in_session_is_expanded_in_the_table(self):
+        row = lambda w, v=None: next(l for l in self.text(v or self.session(), w) if "└ " in l).strip("│ ")
+        for w in (112, 99, 95, 92): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$" if w < 112 else r"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   TIME USED: ■ ■( □){16} ┘$")
+        for w in (79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
+        for w in (60, 50): self.assertRegex(row(w), r"^└ LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
+        for w in (40, 60, 79, 112, 200):
+            v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]; text = "\n".join(self.text(v, w))
+            self.assertNotIn("TIME USED", text); self.assertNotIn("LIMIT", text); self.assertRegex(row(w, v), r"^└ .*TOOK 2:12 +┘$")             # no limit: no bar, none made up
+        for name in self.STATES:
+            for w, h in ((60, 23), (80, 30), (112, 60), (112, None), (200, 60)):
+                title = self.STATES[name][2]; tint = {"IN SESSION": "@run", "WAITING": "@wait"}.get(title); s = self.f.screen(self.state(name), w, h); on = []
+                for i, ps in enumerate(s):
+                    styles = {st.partition("@")[2] for t, st in ps[1:-1]} if ps and ps[0][0] == "│" else {""}; self.assertFalse([1 for t, st in (ps if ps and ps[0][0] != "│" else ps[:1] + ps[-1:]) if "@" in st])
+                    self.assertEqual(len(styles), 1, (name, w, h, i)); on += [i] if styles != {""} else []; self.assertIn("@" + styles.pop(), ("@", tint))                     # all of the row, between the borders
+                self.assertEqual(len(on), 0 if not tint else 3 if (h or 99) > 23 else 2, (name, w, h)); self.assertEqual(on, list(range(on[0], on[0] + len(on))) if on else [])
+                if on: self.assertIn("line-1", "".join(t for t, _ in s[on[0]])); self.assertIn("└ ", "".join(t for t, _ in s[on[-1]])); self.assertEqual({st for i in on for t, st in s[i][1:-1] if set(t) & set("│└┘")}, {("amber" if tint == "@wait" else self.f.BORDER) + tint})
+    def test_time_tiles(self):
+        for w in (79, 112, 200):
+            for used in (0, 132, 900, 1799, 1800, 1860):
+                s = self.text(self.session(used), w); l = next(l for l in s if "TIME USED" in l); tiles = re.search("[■□][■□ ]*[■□]", l).group(); full = tiles.count("■"); n = len(tiles.split())
+                self.assertEqual(tiles, " ".join("■" * full + "□" * (n - full))); self.assertEqual(full, n if used >= 1800 else n * used // 1800 + 1, (w, used))       # the share of the limit that is used, then the current tile
+                styles = [st for ps in self.f.screen(self.session(used), w) if any(t == "TIME USED: " for t, _ in ps) for t, st in ps if t.strip() in ("■", "□")]
+                self.assertEqual(styles, ["white@run"] * n if used >= 1800 else ["white@run"] * (full - 1) + ["cyan@run"] + ["tile@run"] * (n - full))
+                self.assertIn(" ".join("#" * full + "." * (n - full)), "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
+    def test_the_figures_fit_with_a_long_model_and_ledger_name(self):
+        for w in (40, 60, 79, 99, 112):
+            v = dict(self.session(), model="qwen3-coder-30b-a3b-instruct", db="my-long-ledger-name.db"); s = self.text(v, w); self.assertLessEqual(max(map(len, s)), w); self.assertTrue(s[3].startswith("SETTLED MAX"))
+            if w >= 79: self.assertRegex(s[4], r"^1\.0 FLOP +4/20( opened)? +70( eligible)? +12\.3x +qwen3-c\S* +my-long\S*$"); self.assertEqual(s[3].split()[-2:], ["MODEL", "DB"])
+            if w == 112: self.assertIn("qwen3-coder-30b-a3b-instruct", s[4])
+    def test_miners_and_log_have_columns(self):
+        for w in (79, 112):
+            sec = self.sections(self.text(self.session(), w)); self.assertEqual(sec["RECENT MINERS"], ["5MinerAb    1   in session    1   held    1   settled", "5MinerGo    1   refused", "5MinerFa    1   failed"])
+            log = sec["LOG"]; at = {re.search(r"escrow cap|SESSION_FAILED|\"", l).start() for l in log}; self.assertEqual(at, {len("00:00:00  line-1  ") + (32 if w == 112 else 26)})
+            self.assertRegex(log[0], r"^\d\d:\d\d:\d\d  line-1  opened on 5MinerAb +escrow cap 0\.9$")
+        v = dict(self.session(), log=[("12:00:00", "l", "failed: SESSION_FAILED: " + "word " * 40)])
+        for w in (60, 79, 112, 132): l = self.sections(self.text(v, w))["LOG"][0]; self.assertRegex(l, r'SESSION_FAILED  "wo.*…"$'); self.assertLessEqual(len(l), w)       # cut inside the quotation marks
+    def test_between_sessions_says_how_the_last_one_ended(self):
+        for w, h in ((60, 30), (112, 60)):
+            t = "\n".join(self.text(self.state("between"), w, h)); self.assertIn("between sessions: last session settled", t); self.assertNotIn("settled: settled", t)
     def keyed(self, name, mode="live", lines=8, stop_file="x", asked=False, clear=False):
         """view() with the keys of a terminal; clear: c was pressed on this very screen."""
         k = self.f.Keys(stop_file); k.fd = 0; view = self.f.view
@@ -748,7 +833,7 @@ class V(unittest.TestCase):
                                 self.assertTrue(last.startswith(f" {v['key'][0]}  {v['key'][1].split()[0]}"), at); self.assertEqual(" c  clear" in last, log, at)
                                 self.assertEqual((" k  asked" in last, " k  ask" in last), (wallet and asked, wallet), at)
                                 if w >= 68: self.assertEqual(f"{'asked' if asked else 'ask'} for the wallet" in last, wallet, at)
-                                if h is None or h >= 20: self.assertEqual(s[-3:-1], ["", ""], at)
+                                if h is None or h >= 23: self.assertEqual(s[-3:-1], ["", ""], at)
         self.assertEqual(self.keyed("wallet", stop_file=None)["keys"], [("c", "clear the log", True)])
         self.assertEqual(self.keyed("wallet", asked=True)["keys"][0], ("k", "asked for the wallet", False))
         chip = lambda asked: next(st for t, st in self.f.screen(self.keyed("wallet", asked=asked), 112)[-1] if t == " k "); self.assertEqual((chip(False), chip(True)), ("chip", "grey"))
@@ -759,7 +844,7 @@ class V(unittest.TestCase):
         see = lambda *atts: self.f.view(self.snap(atts, st, live="LIVE"), "live", k)
         v = see(a, b); self.assertEqual((len(v["log"]), v["log_cleared"]), (3, None)); k.seen = self.snap([a, b])["attempts"]; k.press("c")
         v = see(a, b); self.assertEqual(v["log"], []); self.assertRegex(v["log_cleared"], r"^\d\d:\d\d:\d\d$")
-        self.assertEqual(self.f.doing(v)[0], "IN SESSION"); self.assertEqual([r["state"] for r in v["rows"][:2]], ["in session", "settled"]); self.assertEqual(v["metrics"][0][1], "1.0 FLOP")
+        self.assertEqual(self.f.doing(v), "IN SESSION"); self.assertEqual([r["state"] for r in v["rows"][:2]], ["in session", "settled"]); self.assertEqual(v["metrics"][0][1], "1.0 FLOP")
         done = dict(b, state="settled", end_ts=180); v = see(a, done); self.assertEqual([(l, x.split(",")[0]) for _, l, x in v["log"]], [("b", "settled")])      # ended after the press: new
         more = [dict(line=x, ts=200 + i, end_ts=210 + i) for i, x in enumerate("cdefgh")]
         log = lambda v, h=80: (lambda s: s[next(i for i, l in enumerate(s) if l.startswith("── LOG")) + 1:next(i for i, l in enumerate(s) if l.startswith("── INFO"))])(self.text(v, 112, h))
@@ -771,110 +856,47 @@ class V(unittest.TestCase):
                 for h in (23, 30, 40, 48, 52, 60, None):
                     s, c = self.text(self.keyed(name), w, h), self.text(self.keyed(name, clear=True), w, h); top = next((i for i, l in enumerate(s) if l.startswith("── LOG")), len(s))
                     self.assertEqual(s[:top], c[:top], (name, w, h)); self.assertLessEqual(len(c), len(s))
-    def test_between_sessions_says_how_the_last_one_ended(self):
-        for w, h in ((60, 30), (112, 60)):
-            t = "\n".join(self.text(self.state("between"), w, h))
-            self.assertIn("last session settled", t); self.assertNotIn("settled: settled", t)
-
-    def test_the_wait_for_the_wallet_is_said_in_the_header_of_the_card(self):
+    def test_the_wait_for_the_wallet_is_said_under_the_waiting_line(self):
         busy = "another program is using this wallet; starts when it finishes"; at = "asked the other program at 16:20:11; it is finishing its sessions"; hint = "k asks the other program to finish"
         for used in ("0:00", "9:59", "59:58", "600:07"):
             for new, asked, stop_file, says in ((None, False, "x", hint), (None, False, None, None), (at, True, "x", at), ("could not ask the other program (PermissionError)", False, "x", "could not ask the other program (PermissionError)")):
                 with unittest.mock.patch.dict(self.STATES, wallet=("waiting_wallet", f"{busy} ({used})" + (f"; {new}" if new else ""), "WAITING")):
                     for mode in ("live", "watch"):
                         v = self.keyed("wallet", mode, stop_file=stop_file, asked=asked); says_ = None if says == hint and mode == "watch" else says
-                        for w in (40, 46, 54, 60, 61, 70, 79, 86, 87, 99, 112, 200):
-                            for h in (16, 18, 20, 23, 30, 40, 60, 80, None):
+                        for w in (40, 46, 54, 61, 79, 87, 99, 112, 200):
+                            for h in (16, 23, 30, 39, 59, None):
                                 for s, glyph in ((self.text(v, w, h), "◷ "), (self.f.plain(v, w + 1, h), "")):
-                                    text = "\n".join(s); where = (used, says, mode, w, h, glyph); top = next((l for l in s if "WAITING" in l), None); waited = f"({glyph}{used})"
-                                    self.assertNotRegex(text, r"\(◷? ?\d+:\d\d\); ", where)
-                                    if not top: self.assertLess(h or 99, 23 + (mode == "watch"), where); self.assertRegex(text, rf"another program is using .*\({used}\)", where); continue       # no room for the card: in INFO, as before
-                                    self.assertEqual((text.count(waited), top.count(waited), len(re.findall("another program is using|wallet in use", text))), (1, 1, 1), where)
-                                    self.assertEqual((len(top), top[-1]), (min(w, 132), "╮" if glyph else "+"), where); self.assertRegex(top, r"\) [─-]+[╮+]$", where); self.assertNotIn("…", top)
-                                    full = [x for x in (busy, busy.split(";")[0], "wallet in use") if len(f"╭─  WAITING: {x} {waited} ─╮") <= min(w, 132)]
-                                    self.assertIn(f"  WAITING: {full[0]} {waited} ", top, where)                       # the longest one that fits
-                                    infos = s[next((i for i, l in enumerate(s) if l[3:7] == "INFO"), len(s)):]
-                                    self.assertEqual(sum((says_ or hint)[:28] in l for l in infos), 1 if says_ else 0, where); self.assertNotEqual(len(infos), 1, where)
-                                    if not infos: self.assertEqual((says_, s[-3:-1], bool(s[-4])), (None, ["", ""], True), where)      # nothing to say: no section, and the spacing stays
-        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="none"): self.assertIn("finishes (1:24) ─", "\n".join(self.text(self.state("wallet"))))
-        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="nerd"): self.assertIn("finishes (\U000f0150 1:24) ─", "\n".join(self.text(self.state("wallet"))))
-        self.assertIn("2 eligible offers (< 3); waiting 120 s", "\n".join(self.text(self.state("pool")))); self.assertNotIn("WAITING:", "\n".join(self.text(self.state("pool"))))     # only for the wallet
-    def test_only_the_card_of_a_wait_has_an_orange_border(self):
-        for name, (_, _, title) in self.STATES.items():
-            for w, h in ((60, 23), (80, 30), (112, 60), (112, None)):
-                box = []; on = False
-                for ps in self.f.screen(self.state(name), w, h):
-                    on = on or ps[:1] and ps[0][0] == "╭─ "
-                    if on: box.append(ps); on = not ps[0][0].startswith("╰")
-                    else: self.assertFalse([1 for t, st in ps if set(t) & set("│╭╮╰╯├┤") and st == "amber"], name)
-                styles = {st for ps in box for t, st in ps if set(t) & set("│╭╮╰╯─")}; self.assertEqual(styles, {"amber" if title == "WAITING" else self.f.BORDER}, (name, w, h))
-        if HAVE_RICH:
-            sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-            for style, _ in floponce_ui.STYLE.values(): self.assertTrue(style["warn"].endswith(" on " + style["amber"]))     # the colour of the badge
-    def test_an_extra_empty_line_above_the_log(self):
-        log = lambda s: next((i for i, l in enumerate(s) if l.startswith("── LOG")), None)
-        for name in self.STATES:
-            for mode in ("live", "watch"):
-                for w in (40, 60, 80, 112, 200):
-                    for lines in (1, 8, 60):
-                        v = self.state(name, mode, lines); s = self.text(v, w); i = log(s); at = (name, mode, w, lines)
-                        self.assertEqual((s[i - 3:i], bool(s[i - 4])), ([""] * 3, True), at)                 # two between all other panels
-                        for h in range(30, 70, 3):
-                            s = self.text(v, w, h); i = log(s)
-                            if i: self.assertEqual(s[i - 1], "", (*at, h))
-                    high = self.text(v := self.state(name, mode), w, 200); h = len(self.text(self.state("fee" if name == "wallet" else name, mode), w, 200)); i = log(high)
-                    self.assertEqual(self.text(v, w, h), high, at); self.assertEqual(self.text(v, w, h - 1), high[:i - 1] + high[i:], at)      # one row less: this line goes, and nothing else
-    def test_borders_have_the_colour_of_the_logo(self):
+                                    text = "\n".join(s); where = (used, says, mode, w, h, glyph); row = next(l for l in s if "WAITING: " in l); waited = f"({glyph}{used})"; end = "┘" if glyph else "+"
+                                    self.assertEqual((text.count("WAITING"), text.count(waited), row.count(waited), len(re.findall("another program is using| in use ", text))), (1, 1, 1, 1), where)
+                                    self.assertEqual(len(row), min(w, 132), where); self.assertRegex(row, rf"\) +[{end}] +[│|]$", where); self.assertNotRegex(row, "[…~]")
+                                    room = min(w, 132) - 2 - (4 if min(w, 132) >= 80 else 2) - 4; full = [x for x in (busy, busy.split(";")[0], "wallet in use", "in use") if len(f"WAITING: {x} {waited}") <= room]
+                                    self.assertIn(f" WAITING: {full[0]} {waited} ", row, where)                       # the longest one that fits
+                                    self.assertEqual(sum((says_ or hint)[:28] in l for l in s if l[:2] in ("• ", "* ")), 1 if says_ else 0, where)        # STATUS has only what is new
+        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="none"): self.assertIn("finishes (1:24) ", "\n".join(self.text(self.state("wallet"))))
+        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="nerd"): self.assertIn("finishes (\U000f0150 1:24) ", "\n".join(self.text(self.state("wallet"))))
+        for name, says in (("pool", "2 eligible offers (< 3); waiting 120 s"), ("fee", "fee multiplier 60.0x > 50x; waiting 120 s")): self.assertIn(f"└ WAITING: {says} ", "\n".join(self.text(self.state(name), 60)))      # the other waits too
+    def test_borders_have_the_colour_of_the_logo_and_the_table_of_a_wait_is_orange(self):
         f = self.f; self.assertEqual(f.LOGO_O, f.BORDER)
         for name in self.STATES:
             for w, h in ((60, 16), (80, 23), (112, 29), (112, None), (200, 60)):
-                ps = [p for row in f.screen(self.state(name), w, h) for p in row]; frames = [st for t, st in ps if set(t) & set("│╭╮╰╯├┤─")]
-                self.assertEqual(set(frames) - ({"amber"} if self.STATES[name][2] == "WAITING" else set()), {f.BORDER}, (name, w, h)); self.assertTrue([st for t, st in ps if t in ("o", "█▀█", "█ █", "▀▀▀") and st.lower() == f.BORDER])
+                s = f.screen(self.state(name), w, h); frames = {st.partition("@")[0] for ps in s if ps and ps[0][0][:1] in tuple("│╭╰├") for t, st in ps if set(t) & set("│╭╮╰╯├┤└┘")}
+                self.assertEqual(frames, {"amber" if self.STATES[name][2] == "WAITING" else f.BORDER}, (name, w, h)); self.assertEqual([t for t, st in s[0] if st.lower() == f.BORDER], ["o", "o"])
+                self.assertEqual({st for ps in s if ps and not ps[0][0][:1] in tuple("│╭╰├") for t, st in ps if "──" in t} | {f.BORDER}, {f.BORDER})      # and every section's rule
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-            for style, _ in floponce_ui.STYLE.values(): self.assertEqual(style[f.LOGO_O.upper()].split()[-1], style[f.BORDER])
-    def test_empty_lines_under_the_name_above_info_and_above_the_key(self):
+            for style, _ in floponce_ui.STYLE.values(): self.assertEqual(style[f.LOGO_O.upper()].split()[-1], style[f.BORDER]); self.assertTrue(style["warn"].endswith(" on " + style["amber"]))     # the orange of the badge
+    def test_the_empty_lines_between_the_panels(self):
+        log = lambda s: next((i for i, l in enumerate(s) if l.startswith("── LOG")), None)
         for name in self.STATES:
             for mode in ("live", "watch"):
-                for lines in (1, 2, 8, 60):
-                    for w in (60, 80, 100, 112, 132, 200):
-                        for h in (20, 23, 27, 29, 40, 60, None):
-                            v = self.state(name, mode, lines); s = [l.strip() for l in self.text(v, w, h)]; at = (name, mode, lines, w, h)
-                            logo = next(i for i, l in enumerate(s) if v["clock"] in l); logo += 1 if s[0].startswith("█") else 0
-                            self.assertEqual((s[logo + 1], bool(s[logo + 2])), ("", True), at)
-                            info = next((i for i, l in enumerate(s) if l.startswith("── INFO")), None)
-                            if info is None: self.assertEqual(name, "wallet")         # the card says it, and INFO has nothing to add
-                            else: self.assertEqual(s[info - 1], "", at)
-                            if v["key"]: self.assertEqual((s[-3:-1], s[-1], bool(s[-4])), (["", ""], "  ".join(v["key"]), True), at)        # exactly two, and the key is the last row
-    def test_session_card_columns(self):
-        order = ["LINE", "OPENED", "MINER", "TRY", "ESCROW CAP", "CLI TIME LIMIT"]; values = ["line-1", self.f.clock(9000), "5MinerAb", "1/3", "0.9 FLOP", "2:12 / 30:00"]
-        for name, vals in (("session", values), ("wallet", ["line-1", "–", "–", "0/3", "–", "–"]), ("between", ["–"] * 6)):
-            v = self.state(name)
-            for s, side in ((self.text(v), "│"), (self.f.plain(v, 113), "|")):
-                i = next(i for i, l in enumerate(s) if "CLI TIME LIMIT" in l); label, value = s[i], s[i + 1]
-                self.assertEqual(re.split(r"\s{3,}", label.strip(side + " ")), order); self.assertEqual(re.split(r"\s{3,}", value.strip(side + " ")), [x.replace("–", "–" if side == "│" else "-") for x in vals])
-                self.assertTrue(label.endswith("CLI TIME LIMIT   " + side))                       # in line with the percentage below
-                if name == "session": self.assertTrue(next(l for l in s if "TIME USED" in l).endswith("7%   " + side))
-        for w, gone in ((60, []), (54, ["OPENED"]), (46, ["OPENED", "TRY"])):                     # the last to go: line, miner, escrow cap, time limit
-            label = next(l for l in self.text(self.session(), w) if "CLI TIME LIMIT" in l); self.assertEqual([k for k in order if k not in label], gone)
-        styles = [ps for ps in self.f.screen(self.session(), 112) if any(t == "2:12" for t, _ in ps) and any(" / 30:00" in t for t, _ in ps)][0]
-        self.assertEqual([st for t, st in styles if t.strip() and t[0] != "│"], ["b", "b", "b", "b", "b", "grey", "b", "grey"])
-    def test_time_tiles(self):
-        bar = lambda v, w: next((l for l in self.text(v, w) if "TIME USED" in l), None)
-        for w in (60, 80, 112, 200):
-            for used, pct in ((0, "0%"), (132, "7%"), (900, "50%"), (1799, "99%"), (1800, "100%"), (1860, "103%")):
-                l = bar(self.session(used), w); row = re.search("[■□][■□ ]*[■□]", l).group(); full = row.count("■"); n = len(row.split())
-                self.assertEqual(len(l), min(w, 132)); self.assertRegex(l, rf"[■□]  +{pct} +│$"); self.assertEqual(row, " ".join("■" * full + "□" * (n - full)))
-                self.assertEqual(full, n if used >= 1800 else n * used // 1800 + 1, (w, used))        # the tiles used, then the current one
-                styles = [st for ps in self.f.screen(self.session(used), w) if any(t == "TIME USED: " for t, _ in ps) for t, st in ps if t.strip() in ("■", "□")]
-                self.assertEqual(styles, ["white"] * n if used >= 1800 else ["white"] * (full - 1) + ["cyan"] + ["tile"] * (n - full))
-                self.assertIn(" ".join("#" * full + "." * (n - full)), "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
-            v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]
-            text = "\n".join(self.text(v, w)); self.assertIsNone(bar(v, w)); self.assertNotIn("CLI TIME LIMIT", text)           # no limit: no bar, none made up
-            self.assertRegex(text, r"5MinerAb .*0\.9 FLOP +2:12 +│"); self.assertIn(" TOOK ", text)
-    def test_one_tile_helper_for_lines_and_time(self):
-        f = self.f; self.assertEqual(f.tiles(["settled", "in session", "not run"], 3), f.tiles(["used", "current", "left"], 3))
-        self.assertEqual(f.tiles(["settled", "not run"], 4), [("■ ", "white"), ("■ ", "white"), ("□ ", "tile"), ("□", "tile")]); self.assertEqual(f.tiles([], 0), [])
+                for w in (40, 60, 79, 112, 200):
+                    for lines in (1, 8, 60):
+                        v = self.state(name, mode, lines); s = self.text(v, w); at = (name, mode, w, lines); self.assertEqual((s[1][:1], s[2]), ("─", ""), at)
+                        blank = {l.split()[1]: next(k for k in range(9) if s[i - k - 1]) for i, l in enumerate(s) if l.startswith("── ")} | {"table": next(k for k in range(9) if s[next(i for i, l in enumerate(s) if l[:1] == "╭") - k - 1])}
+                        self.assertEqual(blank, {"table": 2, "STATUS": 2, "RECENT": 2, "LOG": 3, "INFO": 2}, at)                 # two, and one more above LOG
+                    high = self.text(v := self.state(name, mode), w, 200); i = log(high); h = next(h for h in range(len(high), 200) if self.text(v, w, h) == high)
+                    self.assertLessEqual(h - len(high), 5 - min(5, max(1, len(v["log"]))) + (name in ("wallet", "pool", "fee")), at)            # at most the rows that a longer LOG or STATUS would need
+                    self.assertEqual(self.text(v, w, h - 1), high[:i - 1] + high[i:], at)                                                       # one row less: that line goes, and nothing else
     def test_a_line_that_has_not_run_is_shown_as_queued(self):
         st = dict(phase="stopped", stop_reason="end of the job file", cap=20, tries=3, lines=json.dumps([{"id": i, "guard": None} for i in ("a", "not run", "c")]))
         done = self.f.view(self.snap([dict(line="a")], st)); live = self.session()
@@ -887,33 +909,27 @@ class V(unittest.TestCase):
                     self.assertLessEqual(max(map(len, s)), min(w, 132), at); self.assertNotRegex(re.sub(r"(?m)^│ +not run ", "", text), "not run", at)
                     for out in (text, "\n".join(self.f.plain(v, w + 1, h))):
                         if v is done: self.assertRegex(out, r"c +\S queued +0/3 ", at)                    # the state column, not cut off
-                        if w >= 112: self.assertIn(count, out, at)
-        self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 "); self.assertIn("QUEUED", "\n".join(self.text(done)))     # and the final card
+                        if w >= 112 and (h or 99) >= 40: self.assertIn(count, out, at)
+        self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 ")
         self.assertRegex("\n".join(self.text(done)), r"not run +□ queued +0/3 ")                            # a line's own id is never reworded
-    def test_header_icons(self):
+    def test_clock_icon(self):
         import unicodedata
-        line = lambda: next(l for l in self.text(self.session()) if "qwen3-14b" in l)
         with unittest.mock.patch.dict(os.environ):
-            os.environ.pop("FLOPONCE_ICONS", None); self.assertIn("▣ qwen3-14b  ·  ⛁ l.db  ·  ◷ ", line())
-            for name, icons in self.f.ICONS.items():
-                os.environ["FLOPONCE_ICONS"] = name.upper(); self.assertEqual([c for c in line() if c in "".join(self.f.ICONS.values())], list(icons))
-                self.assertEqual({c for c in icons if unicodedata.east_asian_width(c) in "WF"}, set())            # one column each
-                self.assertIn("qwen3-14b  |  l.db  |  ", "\n".join(self.f.plain(self.session(), 113)))               # the plain view has none
-            os.environ["FLOPONCE_ICONS"] = "typo"; self.assertIn("▣ qwen3-14b", line())
-    def test_the_logo_stays_while_there_is_room(self):
-        for name in self.STATES:
-            for lines in (1, 2, 8, 60):
-                for w, h in ((107, 27), (127, 27), (131, 27), (131, 39)):
-                    s = self.text(self.state(name, "watch" if name in ("none", "dry") else "live", lines), w, h); text = "\n".join(s)
-                    if w >= 112 or name not in ("none", "dry"): self.assertIn("█▀▀", text, (name, lines, w, h))
-                    self.assertRegex(text, f" {self.STATES[name][2]}:? ")                                          # and the first card with it
+            os.environ.pop("FLOPONCE_ICONS", None); v = self.session(); top = lambda: self.text(v)[0]; self.assertTrue(top().endswith(" ◷ " + v["clock"]))
+            for name, icon in self.f.ICONS.items():
+                os.environ["FLOPONCE_ICONS"] = name.upper(); self.assertTrue(top().endswith(f" {icon} {v['clock']}" if icon else f"  {v['clock']}")); self.assertEqual(len(top()), 112)
+                self.assertNotIn(unicodedata.east_asian_width(icon or " "), "WF")                                    # one column wide
+                self.assertTrue(self.f.plain(v, 113)[0].endswith("  " + v["clock"]))                                  # the plain view has none
+            os.environ["FLOPONCE_ICONS"] = "typo"; self.assertTrue(top().endswith(" ◷ " + v["clock"]))
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}
-        self.assertLessEqual({"session", "dot", "tile", "red", "RED"}, used); self.assertLessEqual(used, set(self.f.SGR))
+        self.assertLessEqual({"dot", "tile@run", "red", "RED"}, used); self.assertLessEqual({st.partition("@")[0] for st in used} - {""}, set(self.f.SGR)); self.assertIn("@run", used)
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-            for style, _ in floponce_ui.STYLE.values(): self.assertEqual(set(self.f.SGR) | {""}, set(style))
+            for style, _ in floponce_ui.STYLE.values(): 
+                self.assertEqual({k for k in style if "@" not in k}, set(self.f.SGR) | {""})
+                for v in (self.session(), self.state("wallet"), self.state("fee")): self.assertLessEqual({st for ps in self.f.screen(v, 112) for _, st in ps}, set(style))     # the tinted ones too
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
     def test_rich_colours_per_terminal(self):
         from rich.console import Console
@@ -946,8 +962,8 @@ class V(unittest.TestCase):
                   duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": "a", "guard": None}, {"id": "[bold]b", "guard": None}]))
         v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), "watch")
         c = Console(file=io.StringIO(), width=113, color_system=None); c.print(floponce_ui.render(self.f.screen(v, 112))); out = c.file.getvalue()
-        for label in ("READ-ONLY: SPENDS NOTHING", "LIVE (pid ok)", "a in session on 5MinerAb", "no progress until the CLI exits", "not settled yet",
-                      "SETTLED MAX is the offer minimum, not a receipt", "one session at a time, not parallel lanes", "[bold]b", " q  quit", "█▀█"):
+        for label in ("READ-ONLY: SPENDS NOTHING", "LIVE  pid ok", "a in session on 5MinerAb", "no progress until the CLI exits", "not settled yet",
+                      "SETTLED MAX is the offer minimum, not a receipt", "one session at a time, not parallel lanes", "[bold]b", " q  quit", "└ OPENED "):
             self.assertIn(label, out)
 
 if __name__ == "__main__":
