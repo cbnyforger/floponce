@@ -1,0 +1,9 @@
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+*keystore*.json
+*wallet*.json
+results*.md
+results*.jsonl
+__pycache__/
