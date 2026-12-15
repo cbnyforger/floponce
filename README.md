@@ -56,14 +56,15 @@ For each line, in order:
 3. Read live signed offers from the indexers (`--indexer`, default: hayesfloptribe.com and flopmesh.com). Keep offers
    for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
    `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
-4. Wait while fewer than `--min-pool` offers are eligible. Otherwise pick one at random, write the attempt to the ledger,
+4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
+   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one at random, write the attempt to the ledger,
    then run the session.
 5. Record the outcome:
 
 | Outcome | Meaning | Next |
 |---|---|---|
 | `settled` | channel settled, reply stored | line done, never paid again |
-| `noffer` | offer gone before the open, nothing opened | try another offer (doesn't count as a try or toward the cap) |
+| `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
 | `failed` | no channel opened | retry on another miner, up to `--tries` |
 | `unknown` | a channel exists but the CLI didn't report a settle (or timed out) | **held**: check it yourself, then `resolve` |
 

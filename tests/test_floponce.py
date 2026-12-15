@@ -18,6 +18,7 @@ if mode == "ok": print(json.dumps({"reply": "A summary. " * 200, "channel": "0xa
 elif mode == "nooffer": print("no live signed offer matches"); sys.exit(5)
 elif mode == "unknown": print(json.dumps({"error": "timeout", "channel": "0x123"})); sys.exit(1)
 elif mode == "fail": print(json.dumps({"error": "boom"})); sys.exit(1)
+elif mode == "fee": print(json.dumps({"ok": False, "code": "SESSION_FAILED", "message": "direct session open refused: chain fee multiplier 84.5"})); sys.exit(1)
 '''
 
 class T(unittest.TestCase):
@@ -34,7 +35,7 @@ class T(unittest.TestCase):
     def run_tool(self, mode="ok", *extra):
         env = dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log)
         return subprocess.run([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli,
-                               "--indexer", self.ix, "--gap", "0", "--wait", "0", "--max-waits", "0", *extra], env=env, capture_output=True, text=True)
+                               "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", *extra], env=env, capture_output=True, text=True)
     def calls(self): return __import__("pathlib").Path(self.log).read_text().split() if os.path.exists(self.log) else []
     def states(self): return sqlite3.connect(self.db).execute("SELECT line, state FROM attempts ORDER BY id").fetchall()
 
@@ -63,6 +64,10 @@ class T(unittest.TestCase):
         import fcntl
         self.run_tool("ok", "--cap", "0"); f = open(self.db + ".lock", "w"); fcntl.flock(f, fcntl.LOCK_EX)
         out = self.run_tool(); f.close(); self.assertIn("another floponce run", out.stderr); self.assertEqual(self.calls(), [])
+    def test_fee_refusal_is_not_a_try(self):
+        self.run_tool("fee", "--tries", "1", "--cap", "1", "--max-misses", "3")   # every open refused on fees: nothing counts
+        self.assertTrue(all(s == "noffer" for _, s in self.states()))
+        self.run_tool("ok", "--cap", "1"); self.assertIn(("l0", "settled"), self.states())
     def test_cap(self):
         self.run_tool("ok", "--cap", "2"); self.assertEqual(len(self.calls()), 2)
     def test_guard_blocks_prefill_heavy(self):

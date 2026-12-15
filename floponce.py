@@ -20,6 +20,18 @@ DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      #
 GN_PER_TOKEN = {"qwen3-32b": 66, "qwen3-30b-a3b": 6, "qwen3-coder-30b-a3b": 6, "qwen3-14b": 30, "qwen2.5-14b": 30,
                 "qwen3-8b": 17, "qwen2.5-7b": 16, "qwen2.5-coder-7b": 16, "qwen3-4b": 8, "qwen3-1.7b": 4}
 UA = "floponce/0.1 (+https://github.com/cbnyforger/floponce)"
+DEFAULT_RPC = "https://testnet.flop.network"
+FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
+
+def fee_multiplier(rpc):
+    """The chain's next fee multiplier (1.0 = no surcharge), or None if the RPC can't be read."""
+    try:
+        body = json.dumps({"id": 1, "jsonrpc": "2.0", "method": "state_getStorage", "params": [FEE_KEY]}).encode()
+        req = urllib.request.Request(rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
+        r = json.load(urllib.request.urlopen(req, timeout=15)).get("result")
+        return int.from_bytes(bytes.fromhex(r[2:]), "little") / 1e18 if r else 1.0
+    except Exception:
+        return None
 
 def now(): return int(time.time())
 def log(*a): print(time.strftime("%H:%M:%S"), *a, flush=True)
@@ -104,7 +116,7 @@ def run_session(a, o, prompt, max_tokens):
         return dict(state="settled", channel=ch, settle_tx=j.get("settle_tx"), reply=j.get("reply"), detail="settled")
     detail = (j.get("message") or j.get("error") or j.get("code") or out.strip()[-300:])
     detail = detail if isinstance(detail, str) else json.dumps(detail)
-    if not ch and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired", out):
+    if not ch and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
         return dict(state="noffer", detail=detail[:300])
     if ch: return dict(state="unknown", channel=ch, detail=detail[:300])   # a channel exists: settle or refund is not ours to guess
     return dict(state="failed", detail=detail[:300])
@@ -141,7 +153,7 @@ def cmd_run(a):
     bad = [(j["id"], guard(a, j)) for j in jobs]; bad = [b for b in bad if b[1]]
     for lid, why in bad: log(f"skip {lid}: {why}")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
-    misses = 0
+    misses = nmiss = 0
     for j in todo:
         while True:
             state, rows = line_state(c, j["id"])
@@ -149,13 +161,18 @@ def cmd_run(a):
             tries = sum(1 for r in rows if r[0] not in ("noffer",))
             if tries >= a.tries: log(f"{j['id']}: {tries} tries used, giving up"); break
             if opened() >= a.cap: log(f"cap of {a.cap} opened sessions reached"); return
-            tried = {r[1] for r in rows}
+            tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
             pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
                     if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
             if len(pool) < a.min_pool:
                 misses += 1
                 if misses > a.max_waits: log(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
                 log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s"); time.sleep(a.wait); continue
+            fm = None if a.dry_run else fee_multiplier(a.rpc)
+            if fm is not None and fm > a.max_fee_multiplier:      # the CLI refuses the open above its ceiling (50x by default)
+                misses += 1
+                if misses > a.max_waits: log(f"fee multiplier {fm:.1f}x above {a.max_fee_multiplier:g}x {misses} times: stopping"); return
+                log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s"); time.sleep(a.wait); continue
             o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
             if a.dry_run: log(f"DRY {j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} ({len(pool)} eligible)"); break
             c.execute("BEGIN IMMEDIATE")                       # re-check and record the open in one transaction
@@ -174,6 +191,9 @@ def cmd_run(a):
                 if why: log(f"{j['id']}: settled but reply not accepted ({why}); the line stays settled and is not paid again")
                 break
             if r["state"] == "unknown": break
+            if r["state"] == "noffer":
+                nmiss += 1
+                if nmiss >= a.max_misses: log(f"{nmiss} opens refused before a channel (offers gone or fees): stopping"); return
             time.sleep(a.gap)
         time.sleep(a.gap)
 
@@ -229,6 +249,9 @@ def main():
     r.add_argument("--max-gn", type=int, default=240000); r.add_argument("--ratio", type=float, default=4.0, help="prompt <= ratio x answer")
     r.add_argument("--min-chars", type=int, default=300); r.add_argument("--gap", type=float, default=5)
     r.add_argument("--wait", type=int, default=120); r.add_argument("--max-waits", type=int, default=30)
+    r.add_argument("--max-misses", type=int, default=20, help="stop the run after this many refused opens (nothing opened)")
+    r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
+    r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     sp.add_parser("status")
     s = sp.add_parser("resolve"); s.add_argument("line"); g = s.add_mutually_exclusive_group(required=True)
