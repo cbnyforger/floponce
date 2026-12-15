@@ -3,6 +3,8 @@
 Four ready-made job files, one for each group in [Who it's for](../README.md#who-its-for). Set up your wallet first
 ([Quick start](../README.md#quick-start)), then run the commands from the repo's main folder.
 
+**The short way:** `python3 start.py` has all four in a menu, with one session less than the limits below.
+
 **Every command below is a dry run: it reads live offers and spends nothing. Remove `--dry-run` to run it for real.** Each
 example has its own ledger (`--db`), so it has its own spending limit and never touches your other runs.
 

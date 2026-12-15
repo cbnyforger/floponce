@@ -20,8 +20,8 @@ Ctrl-C or a re-run it knows which lines are paid, which can still run, and which
 **What you get**
 
 - **No double payment.** Re-run the same file as often as you like: settled lines are skipped.
-- **A spending limit.** By default a ledger opens at most 20 sessions at up to 2 testnet FLOP each, so 40 FLOP of escrow at
-  most. Chain fees come on top.
+- **A spending limit.** `start.py` opens at most as many sessions as your file has unpaid lines, with up to 1 testnet FLOP
+  of escrow each. It shows the total and asks first. Chain fees come on top.
 - **A dry run** that reads the live offers, shows what it would pick and spends nothing.
 - **One page of results.** Replies are saved, and `render` puts them in a Markdown file.
 - **A live view** of the run, which also works from a second terminal.
@@ -56,7 +56,7 @@ spending.
 
 ## Quick start
 
-You need Python 3.10+, Node.js 22+ and a FLOP **testnet** wallet.
+You need macOS or Linux (on Windows, use WSL), Python 3.10+, Node.js 22+ and a FLOP **testnet** wallet.
 
 **1. Get the tool and a wallet**
 
@@ -81,9 +81,11 @@ Every `id` must be unique, and must stay the same when you run the file again. I
 **3. Look first, then run**
 
 ```
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --live
+python3 start.py
 ```
+
+Pick your own file or an example. You see a dry run and the most it can spend, and nothing is paid until you answer `y`.
+Then the run starts in the live view. To set your own limits, use [the plain commands](docs/REFERENCE.md#startpy-and-the-plain-commands).
 
 **4. Read the results**
 
@@ -94,8 +96,9 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 
 ## Before you spend
 
-- **It spends real testnet FLOP.** Set your own limit with `--cap` (sessions) and `--max-flop` (FLOP per session). For a
-  first test, use `--cap 1`. Failed and held sessions count toward the cap; refused ones don't.
+- **It spends real testnet FLOP.** For a first test, run a file with one line. `floponce.py run` has its own limits: `--cap`
+  (sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default). Failed and held sessions count toward the
+  cap; refused ones don't.
 - **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
 - **Some lines need your decision.** If a session opened but didn't report a settle, its line is **held**, so it can't be
   paid twice. Look up the channel, then tell floponce what happened:
@@ -110,7 +113,7 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 
 ## Watch a run
 
-`run --live` shows the view during a run. `python3 floponce.py watch` shows it in another terminal; it only reads the
+`start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only reads the
 ledger and never spends. This is the top of a `run --live` view during a session, on a test
 ledger with made-up miners. `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 

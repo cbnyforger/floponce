@@ -2,12 +2,44 @@
 
 The details behind the [README](../README.md). `python3 floponce.py run --help` lists every option.
 
+- [`start.py` and the plain commands](#startpy-and-the-plain-commands)
 - [What a run does](#what-a-run-does)
 - [Job file fields](#job-file-fields)
 - [Work keys: one list of paid work for several tools](#work-keys-one-list-of-paid-work-for-several-tools)
 - [Sharing a wallet, and the public indexers](#sharing-a-wallet-and-the-public-indexers)
 - [The live view](#the-live-view), and its [colours, fonts and icons](#colours-fonts-and-icons)
 - [A `floponce` command](#a-floponce-command)
+
+## `start.py` and the plain commands
+
+```
+python3 start.py               # a menu: your own jobs.jsonl, or one of the examples
+python3 start.py batch         # an example by its name, or the path of a job file: no menu
+python3 start.py --dry-run     # stop after the dry run
+```
+
+`start.py` calls `floponce.py`, with limits for that one start:
+
+| | `start.py`, each start | `floponce.py run`, by default |
+|---|---|---|
+| Sessions it can open | the lines still to run; settled and held lines are skipped | 20 in the ledger, ever (`--cap`) |
+| Escrow per session | up to 1 FLOP | up to 2 FLOP (`--max-flop`) |
+| Lines that failed before | may run again | up to 3 tries per line, ever (`--tries`) |
+
+- It uses `my-testnet-wallet.json` in the project folder. The password comes from `FLOP_PW`; if that isn't set, it asks. It
+  is never saved or put on a command line.
+- Your own files use the ledger `floponce.db`. Each example has its own, such as `batch.db`.
+- If a line has a `key`, it uses the registry `work.db` ([work keys](#work-keys-one-list-of-paid-work-for-several-tools)).
+- If `examples/my-miners.txt` exists, its miners are never paid.
+- It doesn't use a wallet lock. If another program signs with the same wallet, use `floponce.py` with `--wallet-lock`.
+- Without a terminal it asks nothing and runs nothing: it prints the `floponce.py` command for the same run and exits 2.
+
+The plain commands, for your own limits or a job without a terminal:
+
+```
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --live
+```
 
 ## What a run does
 
