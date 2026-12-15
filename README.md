@@ -112,6 +112,18 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 - **Keep it honest.** Use one wallet per operator, never pay your own miners, and don't resend the same work to inflate
   spend.
 
+## Pick miners by their history
+
+By default floponce picks at random from the offers that fit. It can also look at how fast the miners on offer settled
+lately, from the block explorer's public data:
+
+```
+python3 floponce.py miners        # free: a table of the miners on offer
+```
+
+Add `--pick fast` to a run, and the ones that settled fast are picked more often. It is history, not a promise.
+[How the score works](docs/REFERENCE.md#how-fast-the-miners-settle-miners-and---pick-fast).
+
 ## Watch a run
 
 `start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only

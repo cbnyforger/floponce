@@ -4,6 +4,7 @@ The details behind the [README](../README.md). `python3 floponce.py run --help` 
 
 - [`start.py` and the plain commands](#startpy-and-the-plain-commands)
 - [What a run does](#what-a-run-does)
+- [How fast the miners settle: `miners` and `--pick fast`](#how-fast-the-miners-settle-miners-and---pick-fast)
 - [Job file fields](#job-file-fields)
 - [Work keys: one list of paid work for several tools](#work-keys-one-list-of-paid-work-for-several-tools)
 - [Sharing a wallet, and the public indexers](#sharing-a-wallet-and-the-public-indexers)
@@ -53,8 +54,9 @@ For each line, in order:
    for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
    `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
 4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
-   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one at random, write the attempt to the ledger,
-   then run the session.
+   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one
+   at random (or, with `--pick fast`, by [how fast the miners settle](#how-fast-the-miners-settle-miners-and---pick-fast)),
+   write the attempt to the ledger, then run the session.
 5. Record the outcome:
 
 | Outcome | Meaning | Next |
@@ -68,6 +70,31 @@ For each line, in order:
 
 Replies are checked for the page, not for payment. `render` shows a reply only if it is at least `--min-chars` long, at
 least 1/`--ratio` of the prompt, and not a copy of the prompt. There is no judge model.
+
+## How fast the miners settle: `miners` and `--pick fast`
+
+```
+python3 floponce.py miners                                    # free: the miners on offer, with their recent history
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --pick fast
+```
+
+By default a run picks at random from the eligible offers. With `--pick fast` it picks miners that settled fast more often.
+The history comes from the public explorer (testnet.flopscan.io). It is not a promise.
+
+- **The score** is the share of a miner's sessions that were paid within 5 minutes of opening, over the last hour. With fewer
+  than 10 sessions in that hour it covers up to 24 hours, as far as the newest 200 channels reach; with still fewer than 10
+  the miner is unknown. One that is still open after 5 minutes counts as not fast.
+- **Left out**: sessions younger than 5 minutes, escrows under 1 FLOP, the miner's payments to itself, and all but the newest
+  5 sessions of each buyer.
+- **The pick** is random, weighted by the score squared plus a little for everyone, so slow and new miners still get a turn.
+  A small sample is pulled towards the average of the miners on offer, and an unknown miner counts as that average. The last 5
+  sessions with a miner in your own ledger count too. `--exclude`, `--per-miner`, `--tries` and the guards work as before.
+- **The questions** name only the miners on offer. They go out four at a time, for 20 s at most, and the answers are used for
+  15 minutes. They are kept, as totals only, in `miners.db` next to the ledger; you can delete it at any time.
+- **If the explorer doesn't answer**, the run picks at random and `INFO` says why. Scoring never decides whether a line runs,
+  only which offer it gets.
+- `miners` prints the score, the median time of the paid sessions, the number of sessions, the window and the lowest price for
+  each miner. It takes `--model`, `--max-flop`, `--duration`, `--indexer` and `--exclude`, like `run`.
 
 ## Job file fields
 
@@ -165,6 +192,8 @@ What the labels mean:
   in a terminal that isn't known to open links. The states of settled, failed and HELD lines are links too, without an
   underline (Cmd-click or Ctrl-click, as your terminal does it); `status` prints the address of a held one. See
   [links](#colours-fonts-and-icons).
+- **`typical 4:10`**: with `--pick fast`, the median time in which this miner's recent paid sessions settled. It is left out
+  when the miner is unknown. `ESCROW CAP` makes room for it; the same number is in the row above, as `MAX FLOP`.
 - **`TIME USED`**: the same as tiles: `■` is the time used so far, `□` the time left (without Rich: `#` and `.`). It is not
   progress: the CLI reports nothing while a session runs (open, serve and settle are one step).
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.

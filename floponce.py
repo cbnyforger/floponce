@@ -4,6 +4,7 @@
     floponce.py run jobs.jsonl --keystore wallet.json [--password-env FLOP_PW] [--live] [options]
     floponce.py watch [--db floponce.db]     # read-only live view of a run (another terminal, tmux, launchd)
     floponce.py                              # in a terminal, with an existing floponce.db: the same view
+    floponce.py miners [--model M]          # free: how fast the miners on offer settled lately
     floponce.py status [--db floponce.db]
     floponce.py render --out results.md      # accepted replies as a markdown page
     floponce.py export --out results.jsonl   # every line with its outcome
@@ -14,7 +15,8 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, atexit, collections, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time, urllib.parse, urllib.request
+import argparse, atexit, collections, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
@@ -26,6 +28,7 @@ DEFAULT_RPC = "https://testnet.flop.network"
 EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
 LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
 ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
+FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
 
 def fee_multiplier(rpc):
@@ -64,19 +67,21 @@ NEW_COLS = (("end_ts", "INTEGER"), ("completion_tokens", "INTEGER"), ("finish_re
 STATUS_COLS = ("pid INTEGER, started_ts INTEGER, updated_ts INTEGER, phase TEXT, line TEXT, miner TEXT, escrow REAL, pool INTEGER, "
                "fee REAL, note TEXT, stop_reason TEXT, model TEXT, cap INTEGER, tries INTEGER, per_miner INTEGER, duration INTEGER, "
                "max_fee REAL, dry_run INTEGER, lines TEXT")
+STATUS_NEW = (("pick", "TEXT"), ("typical", "INTEGER"))    # how the miners are picked; the usual settlement time of the one in session, s
 
 def db(path):
     c = sqlite3.connect(path, isolation_level=None); c.execute("PRAGMA journal_mode=WAL")
     c.execute("""CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY, line TEXT, ts INTEGER, miner TEXT, model TEXT,
                  escrow REAL, indexer TEXT, state TEXT, channel TEXT, settle_tx TEXT, reply TEXT, detail TEXT, prompt_chars INTEGER)""")
-    have = {r[1] for r in c.execute("PRAGMA table_info(attempts)")}
-    for col, typ in NEW_COLS:                              # CREATE TABLE IF NOT EXISTS never adds columns to an older ledger
-        if col not in have:
-            try: c.execute(f"ALTER TABLE attempts ADD COLUMN {col} {typ}")
+    c.execute(f"CREATE TABLE IF NOT EXISTS run_status(id INTEGER PRIMARY KEY, {STATUS_COLS})")
+    for table, cols in (("attempts", NEW_COLS), ("run_status", STATUS_NEW)):      # CREATE TABLE IF NOT EXISTS never adds columns to an older ledger
+        have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        for col, typ in cols:
+            if col in have: continue
+            try: c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e): raise      # another process added it first
     c.execute("CREATE INDEX IF NOT EXISTS attempts_line ON attempts(line)")
-    c.execute(f"CREATE TABLE IF NOT EXISTS run_status(id INTEGER PRIMARY KEY, {STATUS_COLS})")
     return c
 # attempt states: opening (written before the CLI starts) -> settled | noffer (nothing opened) | failed (no channel)
 #                 | unknown (a channel may exist; never retried until `resolve`)
@@ -180,9 +185,10 @@ def within(limit, f):
     if not box: raise TimeoutError
     if box[0][1]: raise box[0][1]
     return box[0][0]
-def channels(miner, until):
-    """The newest channels of a miner, from the explorer. The request names only the miner."""
-    req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?limit=100&miner={urllib.parse.quote(miner, safe='')}", headers={"User-Agent": UA.split()[0]})
+def channels(miner, until, offset=0):
+    """A hundred channels of a miner, newest first, from the explorer. The request names only the miner."""
+    q = f"limit=100&miner={urllib.parse.quote(miner, safe='')}" + (f"&offset={offset}" if offset else "")
+    req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?{q}", headers={"User-Agent": UA.split()[0]})
     with urllib.request.urlopen(req, timeout=max(.1, until - time.monotonic())) as r:
         body = b""
         while piece := r.read1(65536):
@@ -254,6 +260,95 @@ def run_session(a, o, prompt, max_tokens):
         return dict(state="noffer", detail=detail[:300])
     if ch: return dict(state="unknown", channel=ch, detail=detail[:300])   # a channel exists: settle or refund is not ours to guess
     return dict(state="failed", detail=detail[:300])
+
+# ---------- how fast the miners settle (--pick fast, `miners`) ----------
+# From the explorer's public list of channels: of the sessions that a miner got lately, how many were paid within FAST s. It is history, not
+# a promise, and it only changes which eligible offer is picked: without it, or if anything here fails, the pick is random.
+def settle_stats(rows, miner, t):
+    """A miner's channels, as of `t` -> the sessions that count (n), how many settled fast, the median time of the paid ones, and the window.
+    That is the last hour, or up to a day if the hour has fewer than ENOUGH. Left out: sessions younger than FAST s, escrows under 1 FLOP,
+    the miner's own, and all but the newest five of each buyer."""
+    per, all_ = collections.Counter(), []
+    for x in sorted({x.get("channelId"): x for x in rows}.values(), key=lambda x: -x["openedAt"]):
+        age, buyer = t - x["openedAt"] / 1000, x.get("agent")
+        if not FAST <= age <= 86400 or buyer == miner or not str(x.get("escrow")).isdigit() or int(x["escrow"]) < 10 ** 18: continue
+        per[buyer] += 1
+        if per[buyer] <= 5: all_.append((age, (x["updatedAt"] - x["openedAt"]) / 1000 if x.get("paymentStatus") == "PAID" else None))
+    hour = [x for x in all_ if x[0] <= 3600]; use = hour if len(hour) >= ENOUGH else all_; paid = [s for _, s in use if s is not None]
+    return dict(n=len(use), fast=sum(s <= FAST for s in paid), median=statistics.median(paid) if paid else None, window=3600 if use is hour else max([0] + [a for a, _ in use]),
+                oldest=int(t - use[-1][0]) if use else None, newest=int(t - use[0][0]) if use else None)
+class Speed:
+    """The scores of the miners on offer, kept in miners.db (totals only) and asked for again after FRESH s."""
+    COLS = ("checked_ts", "window", "n", "fast", "median", "oldest", "newest")
+    def __init__(self, path):
+        self.path, self.known, self.calls, self.error, self.again = path, {}, 0, None, 0
+        try:
+            c = self.file()
+            try: self.known = {m: dict(zip(self.COLS, r)) for m, *r in c.execute(f"SELECT miner, {', '.join(self.COLS)} FROM miners")}
+            finally: c.close()
+        except Exception: pass                             # no file, then: the scores are for this run only
+    def file(self):
+        c = sqlite3.connect(self.path, isolation_level=None, timeout=.5)       # only a cache: never wait for it
+        try: c.execute("CREATE TABLE IF NOT EXISTS miners(miner TEXT PRIMARY KEY, checked_ts INTEGER, window INTEGER, n INTEGER, fast INTEGER, median REAL, oldest INTEGER, newest INTEGER)"); return c
+        except Exception: c.close(); raise
+    def save(self, got):
+        try:
+            c = self.file()
+            try: c.executemany(f"INSERT OR REPLACE INTO miners(miner, {', '.join(self.COLS)}) VALUES(?{',?' * len(self.COLS)})", [(m, *(x[k] for k in self.COLS)) for m, x in got.items()])
+            finally: c.close()
+        except Exception: pass
+    def score(self, m):
+        """The fresh totals of a miner with enough sessions, or None: unknown."""
+        x = self.known.get(m); return x if x and x["n"] >= ENOUGH and 0 <= time.time() - x["checked_ts"] <= FRESH else None
+    def typical(self, m): x = self.score(m); return round(x["median"]) if x and x["median"] is not None else None
+    def ask(self, m, end):
+        def page(offset): self.calls += 1; return channels(m, min(end, time.monotonic() + 10), offset)
+        rows = page(0); x = settle_stats(rows, m, time.time())
+        if x["window"] != 3600 and len(rows) >= 100 and rows[-1]["openedAt"] / 1000 > time.time() - 86400: x = settle_stats(rows + page(100), m, time.time())
+        return dict(x, checked_ts=int(time.time()))
+    def refresh(self, miners):
+        """Ask about the miners without a fresh answer, four at a time, for SCORE_LIMIT s at most. -> why there is no answer at all, or None."""
+        age = lambda m: time.time() - self.known.get(m, {}).get("checked_ts", 0); old = sorted((m for m in set(miners) if not 0 <= age(m) <= FRESH), key=lambda m: (-age(m), m))
+        if not old or time.monotonic() < self.again: return None if len(old) < len(set(miners)) else self.error
+        todo, got, bad, stop, end = collections.deque(old), {}, [], threading.Event(), time.monotonic() + SCORE_LIMIT
+        def work():
+            while todo and not stop.is_set() and time.monotonic() < end:
+                try: m = todo.popleft(); got[m] = self.ask(m, end)
+                except Exception as e:
+                    bad.append(f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else "no answer" if isinstance(e, OSError) else "an unreadable answer")
+                    if bad[-1] == "HTTP 429" or len(bad) >= 4 and not got: stop.set()           # don't insist
+        ts = [threading.Thread(target=work, daemon=True) for _ in range(4)]
+        for x in ts: x.start()
+        for x in ts: x.join(max(0, end - time.monotonic()))
+        stop.set(); got = dict(got); self.known.update(got); self.save(got)
+        self.error = None if any(0 <= age(m) <= FRESH for m in miners) else bad[0] if bad else "no answer"; self.again = time.monotonic() + 300 if self.error else 0
+        return self.error
+    def weights(self, c, pool):
+        """One weight per offer, never 0, so every miner can be picked: the share of fast sessions, squared. A small sample counts as ten more
+        sessions at the average of the pool; unknown is that average. The last five sessions of this ledger (`c`) with a miner count too."""
+        own = {}
+        for m, st, took in c.execute("SELECT miner, state, end_ts - ts FROM attempts WHERE state IN ('settled','failed','unknown') AND end_ts IS NOT NULL ORDER BY id DESC"):
+            if len(own.setdefault(m, [])) < 5: own[m].append(st == "settled" and took <= FAST)
+        known = {o["miner"]: self.score(o["miner"]) for o in pool}; shares = [x["fast"] / x["n"] for x in known.values() if x]; avg = sum(shares) / len(shares) if shares else .5; out = []
+        for m, x in ((o["miner"], known[o["miner"]] or dict(n=0, fast=0)) for o in pool):
+            mine = own.get(m, []); out.append(((x["fast"] + sum(mine) + 10 * avg) / (x["n"] + len(mine) + 10)) ** 2 + .02)
+        return out
+
+def miners_file(a): return os.path.join(os.path.dirname(os.path.abspath(a.db)), "miners.db")
+def rate(c, a, st, pool):
+    """For --pick fast: the weights of the offers in `pool`, or None: pick at random, and say why. Nothing here stops or delays a run for longer than SCORE_LIMIT."""
+    try:
+        st["speed"] = st.get("speed") or Speed(miners_file(a)); why = st["speed"].refresh([o["miner"] for o in pool]); ws = None if why else st["speed"].weights(c, pool)
+    except Exception as e: why, ws = type(e).__name__, None
+    said = f"The explorer gave no settlement times ({why}). Picking at random." if why else "fast"
+    if why and st.get("said") != said: log(said, in_view=True)
+    st["said"] = said; note(c, pick=said); return ws
+def pick(pool, ws):
+    try: return random.choices(pool, ws)[0] if ws else random.choice(pool)
+    except Exception: return random.choice(pool)
+def typical(st, m):
+    try: return st["speed"].typical(m) if st.get("speed") else None
+    except Exception: return None
 
 # ---------- commands ----------
 def load_jobs(path):
@@ -332,7 +427,13 @@ def wait_for_wallet(c, lock, line, limit, keys):
         keys.ask.wait(min(2, limit - w))                   # a press ends this pause at once
     return True
 
+def excluded(a):
+    out = set()
+    for f in a.exclude or []: out |= {l.split()[0] for l in open(f) if l.strip() and not l.startswith("#")}
+    return out
+
 def cmd_run(a):
+    if a.pick == "fast" and a.no_explorer: sys.exit("--pick fast needs the explorer: leave out --no-explorer")
     jobs = load_jobs(a.jobs)
     if a.wallet_lock and not os.access(os.path.dirname(os.path.abspath(a.wallet_lock)), os.W_OK):
         sys.exit("--wallet-lock: the folder that would hold the lock doesn't exist or can't be written")
@@ -343,9 +444,7 @@ def cmd_run(a):
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: sys.exit(f"another floponce run holds {a.db}.lock; wait for it or use another --db")
     c = db(a.db)                                           # after the lock: a refused run doesn't even migrate the schema
-    exclude = set()
-    for f in a.exclude or []:
-        exclude |= {l.split()[0] for l in open(f) if l.strip() and not l.startswith("#")}
+    exclude = excluded(a)
     opened = lambda: c.execute("SELECT count(*) FROM attempts WHERE state NOT IN ('noffer')").fetchone()[0]
     per_miner = lambda m: c.execute("SELECT count(*) FROM attempts WHERE miner=? AND state NOT IN ('noffer')", (m,)).fetchone()[0]
     verdicts = [(j["id"], guard(a, j)) for j in jobs]; bad = [b for b in verdicts if b[1]]
@@ -396,6 +495,8 @@ def cmd_run(a):
                     log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s", in_view=True)
                     note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
                     time.sleep(a.wait); continue
+                ws = None
+                if a.pick == "fast": note(c, note="asking the explorer how fast the miners settle"); ws = rate(c, a, st, pool)
                 if not a.dry_run: note(c, note="reading the chain fee multiplier")
                 fm = None if a.dry_run else fee_multiplier(a.rpc)
                 if fm is not None: note(c, fee=fm)
@@ -405,7 +506,7 @@ def cmd_run(a):
                     log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s", in_view=True)
                     note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
                     time.sleep(a.wait); continue
-                o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
+                o = pick(pool, ws); mt = int(j.get("max_tokens") or a.max_tokens)
                 if a.dry_run:
                     log(f"DRY {j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} ({len(pool)} eligible)")
                     note(c, phase="between", miner=o["miner"][:8], escrow=o["escrow"],
@@ -429,7 +530,7 @@ def cmd_run(a):
                     raise
                 st["line"] = j["id"]
                 log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
-                note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"],
+                note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], typical=typical(st, o["miner"]),
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
                 look = Lookup(a.db, aid, o["miner"], me); lost = False
                 try: r = run_session(a, o, j["prompt"], mt); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
@@ -471,6 +572,20 @@ def cmd_run(a):
             if isinstance(sys.stdout, SafeOut): sys.stdout = sys.stdout.view
             try: shown.__exit__(None, None, None)
             except Exception: pass
+
+def cmd_miners(a):
+    """The miners on offer and how fast they settled. Reads public data, opens nothing, and has no wallet or ledger."""
+    skip = excluded(a); pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration) if o["miner"] not in skip]
+    if not pool: print(f"No offers for {a.model} at {a.max_flop:g} FLOP or less right now."); return
+    v = Speed(miners_file(a)); t = time.monotonic(); why = v.refresh([o["miner"] for o in pool]); took = time.monotonic() - t; rows = []
+    for o in pool:
+        x = v.score(o["miner"]); n = v.known.get(o["miner"], {}).get("n", 0); s = v.typical(o["miner"])
+        rows.append((-x["fast"] / x["n"] if x else 1, s or 9e9, o["miner"], f"{100 * x['fast'] / x['n']:.0f}%" if x else "-", mmss(s), n, f"{math.ceil(x['window'] / 3600)} h" if x else "-", f"{o['escrow']:g}"))
+    print(f"{'FAST':>5}  {'TYPICAL':>7}  {'SESSIONS':>8}  {'WINDOW':>6}  {'MIN FLOP':>8}  MINER")
+    for _, _, m, fast, s, n, w, esc in sorted(rows): print(f"{fast:>5}  {s:>7}  {n:>8}  {w:>6}  {esc:>8}  {m}")
+    print(f"\nFAST: of a miner's sessions in the last hour, how many were paid within {FAST // 60} minutes; with fewer than {ENOUGH}, of up to 24 hours."
+          f"\nTYPICAL: the median time of the paid ones. \"-\": fewer than {ENOUGH} sessions, or no answer. This is history, not a promise.")
+    print(f"{len(pool)} miner{'s' * (len(pool) != 1)} offer{'s' * (len(pool) == 1)} {a.model}, {sum(r[3] != '-' for r in rows)} with a score; {v.calls} question{'s' * (v.calls != 1)} to {EXPLORER.split('//')[1]} in {took:.1f} s" + (f"; no settlement times ({why})" if why else "") + ".")
 
 def cmd_status(a):
     c = db(a.db)
@@ -668,7 +783,9 @@ def view(s, mode="watch", keys=None):
                       ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
              squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf,
-             insights=insights(att, rs, listed, alive))
+             insights=insights(att, rs, listed, alive),
+             typical=mmss(rs["typical"]) if alive and phase == "in_session" and rs.get("typical") else None,
+             pick=None if not rs.get("pick") else ("Fast miners are picked more often, by their public history. It is not a promise.", "grey") if rs["pick"] == "fast" else (scrub(rs["pick"]), "amber"))
     if alive and phase == "in_session":
         op = [x for x in by.get(cur, []) if x["state"] == "opening"]
         now_ = (f"{scrub(cur)} in session on {scrub(rs.get('miner'))}: {mmss(t_now - op[-1]['ts'] if op else 0)} of "
@@ -822,7 +939,8 @@ def screen(v, width, height=None, art=True, links=False):
         r = rows[run]; t = session_time(v); opened = [("OPENED ", "grey"), (clock(r["ts"]), "b")]; cap = [("ESCROW CAP ", "grey")] + value(r["max"], "b")
         limit = [("LIMIT ", "grey"), (mmss(t[0]), "b"), (f" / {mmss(t[1])}", "grey")] if t else [("TOOK ", "grey"), (r["took"], "b")]      # no limit, none made up
         explorer = [("EXPLORER ", "grey"), (Link("tx ↗", r["link"]), "link") if links and r["link"] else ("–   ", "grey")]        # as wide without a link
-        for parts in ([opened, cap, limit, explorer], [opened, limit, explorer], [opened, limit], [limit]):         # the row above has the escrow cap too, as MAX FLOP
+        usual = [("typical ", "grey"), (v["typical"], "b")] if v["typical"] else None
+        for parts in ([[opened, cap, limit, usual, explorer], [opened, limit, usual, explorer]] if usual else []) + [[opened, cap, limit, explorer], [opened, limit, explorer], [opened, limit], [limit]]:         # the row above has the escrow cap too, as MAX FLOP
             ps = joined(parts, ("   ", "")); n = (room - 4 - size(ps) - 13) // 2     # time used, not progress: the CLI reports nothing until it exits
             if t and n >= 5: return ps + [("   ", ""), ("TIME USED: ", "grey")] + time_tiles(*t, n)
             if not t and size(ps) <= room - 4: return ps
@@ -886,6 +1004,7 @@ def screen(v, width, height=None, art=True, links=False):
         held = [long] if size(long) + 2 <= W else [skips, more]
     fixed = [ps for ps, standing in v["info"] if standing]
     if alive and not dry and v["max_fee"]: fixed.insert(-1, [(f"FEE waits while the multiplier is above {v['max_fee']:g}x.", "grey")])
+    if v["pick"]: fixed.insert(2, [v["pick"]])
     if alive and not dry: fixed.insert(-1, [("One step: open, serve, settle. No progress shows until the CLI exits.", "grey")])
     def state(has):                                        # (under() adds the row that a wait doesn't need here, so the panels keep their size)
         return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("notes")) + news + counts * has("counts") + held + facts * has("facts")]
@@ -1132,6 +1251,7 @@ def main():
     r.add_argument("--per-miner", type=int, default=3, help="opened sessions per miner in this ledger")
     r.add_argument("--min-pool", type=int, default=3, help="wait until this many eligible offers exist")
     r.add_argument("--indexer", action="append"); r.add_argument("--exclude", action="append", help="file of miner addresses never to pay")
+    r.add_argument("--pick", choices=("random", "fast"), default="random", help="fast: prefer miners that settled fast lately, by the explorer's public data")
     r.add_argument("--max-gn", type=int, default=240000); r.add_argument("--ratio", type=float, default=4.0, help="prompt <= ratio x answer")
     r.add_argument("--min-chars", type=int, default=300); r.add_argument("--gap", type=float, default=5)
     r.add_argument("--wait", type=int, default=120); r.add_argument("--max-waits", type=int, default=30)
@@ -1148,6 +1268,9 @@ def main():
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     r.add_argument("--live", action="store_true", help="in a terminal, show the run in the read-only live view; only what it doesn't show is printed")
     r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")
+    m = sp.add_parser("miners", help="free: how fast the miners on offer settled lately, from public data")
+    m.add_argument("--model", default="qwen/qwen3-14b"); m.add_argument("--max-flop", type=float, default=2.0, help="highest offer minimum"); m.add_argument("--duration", type=int, default=1200)
+    m.add_argument("--indexer", action="append"); m.add_argument("--exclude", action="append", help="file of miner addresses to leave out")
     sp.add_parser("status")
     w = sp.add_parser("watch", help="read-only live view of a ledger; no network, spends nothing")
     w.add_argument("--db", default=argparse.SUPPRESS, help="ledger to watch (default floponce.db)")
@@ -1164,7 +1287,7 @@ def main():
         path = argv[1] if len(argv) == 2 else argv[0][5:] if argv else "floponce.db"
         if sys.stdout.isatty() and os.path.isfile(path): return cmd_watch(argparse.Namespace(db=path, plain=False, once=False))
     a = ap.parse_args()                                    # otherwise: usage on stderr, exit 2, no file created
-    {"run": cmd_run, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
+    {"run": cmd_run, "miners": cmd_miners, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
 
 if __name__ == "__main__":
     try: main()

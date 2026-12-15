@@ -730,6 +730,168 @@ class E(unittest.TestCase):
             self.new(); os.remove(self.key) if key == "no file" else key and Path(self.key).write_text(key)
             rc, out, _ = self.run_("ok", *extra); self.assertEqual((rc, self.ex.asked), (0, []), (extra, key)); self.assertEqual([s for s, _ in self.rows()], [] if "--dry-run" in extra else ["settled"])
 
+class Speedy(http.server.BaseHTTPRequestHandler):
+    """A block explorer with the history of five invented miners: 5Miner0 settles fast, 5Miner1 slowly, 5Miner2 never, 5Miner3 is new, 5Miner4 had a quiet hour."""
+    def do_GET(self):
+        import urllib.parse
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2]).items()}; m, at = q["miner"], int(q.get("offset", 0)); x = self.server
+        with x.lock: x.asked.append(self.path); x.now += 1; x.most = max(x.most, x.now); kind = x.kind(m) if callable(x.kind) else x.kind
+        try:
+            time.sleep(8 if kind == "hangs" else .02); body = {"garbage": "<html>", "list": "[1]", "odd": '{"data": [null, 7, {"miner": "' + m + '"}]}', "null": '{"data": null}'}.get(kind, json.dumps({"data": self.rows(m)[at:at + 100]}))
+            self.send_response(int(kind) if kind.isdigit() else 200); self.end_headers(); self.wfile.write(body.encode())
+        except OSError: pass
+        finally:
+            with x.lock: x.now -= 1
+    @staticmethod
+    def rows(m):
+        if m == "5Miner0": return [ch(m, 400 + 30 * i, 40 + i) for i in range(40)]
+        if m == "5Miner1": return [ch(m, 400 + 30 * i, 250 if i % 4 == 0 else 420) for i in range(40)]
+        if m == "5Miner2": return [ch(m, 400 + 30 * i) for i in range(40)]
+        if m == "5Miner3": return [ch(m, 400 + 30 * i, 30) for i in range(3)]
+        return [ch(m, 20 + i) for i in range(98)] + [ch(m, 9000 + 60 * i, 100) for i in range(30)]
+    def log_message(self, *a): pass
+_n = [0]
+def ch(miner, age, took=None, escrow=2, buyer=None, **k):
+    """One channel as the explorer lists it: opened `age` s ago, paid after `took` s or still open. Each has a buyer of its own unless one is given."""
+    _n[0] += 1; at = int((time.time() - age) * 1000)
+    return dict(dict(channelId=f"0x{_n[0]:064x}", agent=buyer or f"5Buyer{_n[0]}", miner=miner, escrow=str(int(escrow * 10 ** 18)), status="open" if took is None else "settled", paymentStatus="LOCKED" if took is None else "PAID",
+                     openedAt=at, updatedAt=at + int((took or 0) * 1000)), **k)
+
+class S(unittest.TestCase):
+    """--pick fast and `miners`: how fast the miners settle, from the explorer's public data."""
+    @classmethod
+    def setUpClass(cls):
+        cls.f = load_tool(); cls.srv = http.server.HTTPServer(("127.0.0.1", 0), H); cls.ex = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Speedy); cls.ex.daemon_threads = True; cls.ex.lock = threading.Lock()
+        for x in (cls.srv, cls.ex): threading.Thread(target=x.serve_forever, daemon=True).start()
+        cls.ix, cls.url = (f"http://127.0.0.1:{x.server_port}" for x in (cls.srv, cls.ex))
+    @classmethod
+    def tearDownClass(cls):
+        for x in (cls.srv, cls.ex): x.shutdown(); x.server_close()
+    def setUp(self):
+        self.ex.asked, self.ex.now, self.ex.most, self.ex.kind = [], 0, 0, "ok"; self.d = tempfile.mkdtemp(); self.db, self.log, self.jobs = (os.path.join(self.d, x) for x in ("l.db", "calls", "jobs.jsonl"))
+        Path(self.d, "cli").write_text(FAKE); self.lines(1)
+        for k, v in (("EXPLORER", self.url), ("SCORE_LIMIT", 2)): p = unittest.mock.patch.object(self.f, k, v); p.start(); self.addCleanup(p.stop)
+    def lines(self, n): Path(self.jobs).write_text("".join(json.dumps({"id": f"l{i}", "prompt": "Summarise: " + "text " * 100}) + "\n" for i in range(n)))
+    CODE = EXPLORED.replace("f.main()", "f.SCORE_LIMIT = 2; f.main()")
+    def tool(self, *args, mode="ok", url=None, seed=7):
+        p = subprocess.run([sys.executable, "-c", self.CODE.replace("random.seed(7)", f"random.seed({seed})"), TOOL, url or self.url, "20", "--db", self.db, *args], env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log, FAKE_WAIT="0"),
+                           cwd=self.d, capture_output=True, text=True, timeout=60); self.assertNotIn("Traceback", p.stderr); return p
+    def run_(self, *extra, **k):
+        return self.tool("run", self.jobs, "--keystore", "k.json", "--cli", f"{sys.executable} {self.d}/cli", "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", *extra, **k)
+    def calls(self): return Path(self.log).read_text().split() if os.path.exists(self.log) else []
+    def sql(self, q, db=None): c = sqlite3.connect(db or self.db); r = c.execute(q).fetchall(); c.close(); return r
+    def stats(self, rows): return self.f.settle_stats(rows, "5M", time.time())
+    def test_the_fast_share_of_the_last_hour(self):
+        ok = [ch("5M", 400 + i, 100 + i) for i in range(10)]; s = self.stats(ok); self.assertEqual((s["n"], s["fast"], s["window"], round(s["median"])), (10, 10, 3600, 104))
+        for extra, n, fast in (([ch("5M", 301)], 11, 10), ([ch("5M", 290)], 10, 10), ([ch("5M", 290, 5)], 10, 10),                      # still open after 300 s: not fast; younger than 300 s: not counted yet
+                               ([ch("5M", 900, 300)], 11, 11), ([ch("5M", 900, 301)], 11, 10), ([ch("5M", 900, 9, paymentStatus="REFUNDED")], 11, 10),
+                               ([ch("5M", 900, escrow=.99)], 10, 10), ([ch("5M", 900, escrow=1)], 11, 10), ([ch("5M", 900, 9, buyer="5M")], 10, 10),           # too small to count; the miner's own
+                               ([ch("5M", 900 + i, buyer="5Same") for i in range(5)] + [ch("5M", 950 + i, 9, buyer="5Same") for i in range(20)], 15, 10),      # the newest five of a buyer
+                               ([ch("5M", 10 + i, 1, buyer="5Same") for i in range(9)] + [ch("5M", 950 + i, 9, buyer="5Same") for i in range(9)], 15, 15),     # the ones too young to count don't use them up
+                               ([ok[0], dict(ok[1])], 10, 10), ([ch("5M", 900, escrow=3) | {"escrow": "x"}, ch("5M", 900) | {"escrow": None}], 10, 10)):
+            s = self.stats(ok + extra); self.assertEqual((s["n"], s["fast"]), (n, fast), extra[:1])
+        self.assertEqual(round(self.stats([ch("5M", 900, t) for t in (10, 20, 30, 40, 50, 60, 70, 500, 900)] + [ch("5M", 900)] * 3)["median"]), 50)          # of the paid ones, the slow ones too
+    def test_a_quiet_hour_falls_back_to_a_longer_window_then_to_unknown(self):
+        hour, day = [ch("5M", 400 + i, 9) for i in range(9)], [ch("5M", 7200 + i, 400) for i in range(20)]; s = self.stats(hour + day); self.assertEqual((s["n"], s["fast"]), (29, 9)); self.assertTrue(7200 <= s["window"] < 7300)
+        self.assertEqual(self.stats(hour + [ch("5M", 500, 9)] + day)["n"], 10)                              # ten in the last hour are enough
+        self.assertEqual(self.stats(hour + [ch("5M", 86500 + i, 9) for i in range(50)])["n"], 9)            # nothing older than a day
+        v = self.f.Speed(os.path.join(self.d, "m.db")); pool = [dict(miner=f"5Miner{i}") for i in range(5)]; c = self.f.db(self.db); self.assertIsNone(v.refresh([o["miner"] for o in pool]))
+        self.assertEqual([self.f.mmss(t) if (t := v.typical(o["miner"])) else None for o in pool], ["1:00", "7:00", None, None, "1:40"])        # 5Miner2 never paid, 5Miner3 has only three
+        self.assertEqual((v.known["5Miner4"]["n"], v.known["5Miner3"]["n"]), (30, 3)); avg = (1 + .25 + 0 + 1) / 4; w = v.weights(c, pool)
+        want = [((x + 10 * avg) / (n + 10)) ** 2 + .02 for x, n in ((40, 40), (10, 40), (0, 40), (0, 0), (30, 30))]; [self.assertAlmostEqual(a, b, 6) for a, b in zip(w, want)]          # unknown is the average
+        self.assertEqual(sorted(self.ex.asked), sorted([f"/api/compute-channels?limit=100&miner=5Miner{i}" for i in range(5)] + ["/api/compute-channels?limit=100&miner=5Miner4&offset=100"]))      # a second page only where it is needed
+        self.assertLessEqual(self.ex.most, 4); self.assertEqual(v.calls, 6)
+    def test_weights_never_reach_zero_and_a_fast_miner_is_picked_more_often(self):
+        import random
+        v = self.f.Speed(os.path.join(self.d, "m.db")); t = time.time(); c = self.f.db(self.db); pool = [dict(miner=m) for m in ("5Fast", "5Slow", "5New")]
+        v.known = {"5Fast": dict(checked_ts=t, n=100, fast=95, window=3600, median=60), "5Slow": dict(checked_ts=t, n=200, fast=0, window=3600, median=None)}; w = v.weights(c, pool); self.assertGreaterEqual(min(w), .02)
+        rnd = random.Random(7); got = [o["miner"] for o in rnd.choices(pool, w, k=3000)]; self.assertGreater(got.count("5Fast"), 10 * got.count("5Slow")); self.assertGreater(got.count("5Slow"), 20); self.assertGreater(got.count("5Fast"), 2 * got.count("5New"))
+        v.known = {"5Slow": dict(checked_ts=t, n=200, fast=0, window=3600, median=None)}; self.assertEqual(set(v.weights(c, pool)), {.02})        # all slow: still a pick among all of them
+        v.known = {}; self.assertEqual(len(set(v.weights(c, pool))), 1)                                     # nothing known: equal
+        v.known = {"5Fast": dict(checked_ts=t - 901, n=100, fast=95, window=3600, median=60)}; self.assertEqual(len(set(v.weights(c, pool))), 1); self.assertIsNone(v.typical("5Fast"))          # too old to use
+    def test_own_sessions_count_a_little(self):
+        t = int(time.time()); c = self.f.db(self.db); v = self.f.Speed(os.path.join(self.d, "m.db")); v.known = {m: dict(checked_ts=t, n=100, fast=90, window=3600, median=60) for m in ("5A", "5B")}; pool = [dict(miner=m) for m in ("5A", "5B", "5C")]
+        def own(m, state, took): c.execute("INSERT INTO attempts(line, ts, miner, state, end_ts) VALUES('x', ?, ?, ?, ?)", (t - 2000, m, state, took and t - 2000 + took))
+        base = v.weights(c, pool); own("5A", "noffer", 1); own("5A", "opening", None); own("5C", "settled", None); self.assertEqual(v.weights(c, pool), base)         # nothing opened, not over, no time recorded
+        for _ in range(2): own("5A", "failed", 5)
+        two = v.weights(c, pool); self.assertAlmostEqual(two[0], ((90 + 9) / (102 + 10)) ** 2 + .02); self.assertEqual(two[1:], base[1:])
+        for _ in range(30): own("5A", "unknown", 1800)
+        self.assertAlmostEqual(v.weights(c, pool)[0], ((90 + 9) / (105 + 10)) ** 2 + .02)                  # five at most
+        own("5C", "settled", 300); own("5C", "settled", 301); self.assertAlmostEqual(v.weights(c, pool)[2], ((1 + 9) / (2 + 10)) ** 2 + .02)
+    def test_a_run_prefers_the_fast_miner_and_random_stays_the_default(self):
+        self.lines(60); picks = lambda p: re.findall(r"DRY l\d+ -> (5Miner\d)", p.stdout)
+        plain = self.run_("--dry-run", "--per-miner", "99"); self.assertEqual(self.ex.asked, []); self.assertFalse(os.path.exists(os.path.join(self.d, "miners.db"))); self.assertEqual(picks(plain), picks(self.run_("--dry-run", "--per-miner", "99", "--pick", "random")))
+        p = picks(self.run_("--dry-run", "--per-miner", "99", "--pick", "fast")); self.assertEqual(len(p), 60); self.assertGreater(p.count("5Miner0"), 3 * max(1, p.count("5Miner2"))); self.assertGreater(p.count("5Miner0"), picks(plain).count("5Miner0")); self.assertGreater(len(set(p)), 2)
+        self.assertEqual(len(self.ex.asked), 6); self.assertEqual(self.calls(), []); self.assertEqual(self.sql("SELECT count(*) FROM attempts"), [(0,)])        # asked once for all lines; a dry run opens nothing
+        self.run_("--dry-run", "--pick", "fast"); self.assertEqual(len(self.ex.asked), 6)                    # nor does the next run within 15 minutes
+        c = sqlite3.connect(os.path.join(self.d, "miners.db")); c.execute("UPDATE miners SET checked_ts = checked_ts - 901 WHERE miner = '5Miner1'"); c.commit(); c.close(); self.run_("--dry-run", "--pick", "fast"); self.assertEqual(len(self.ex.asked), 7)
+    def test_exclude_per_miner_and_paid_once_still_hold(self):
+        self.lines(9); Path(self.d, "ex.txt").write_text("5Miner0\n5Miner3\n"); p = self.run_("--pick", "fast", "--per-miner", "2", "--exclude", os.path.join(self.d, "ex.txt"), "--min-pool", "1")
+        got = self.calls(); self.assertEqual({m: got.count(m) for m in set(got)}, {"5Miner1": 2, "5Miner2": 2, "5Miner4": 2}); self.assertIn("fewer than 1 eligible offers", p.stdout)
+        self.assertFalse([x for x in self.ex.asked if "5Miner0" in x or "5Miner3" in x]); self.run_("--pick", "fast", "--per-miner", "2", "--exclude", os.path.join(self.d, "ex.txt")); self.assertEqual(len(self.calls()), 6)         # paid once
+        self.assertEqual(self.sql("SELECT DISTINCT state FROM attempts"), [("settled",)])
+    def test_pick_fast_with_the_other_limits_and_a_shared_wallet(self):
+        for kind, pick in (("ok", "fast"), ("500", "The explorer gave no settlement times (HTTP 500). Picking at random."), ("null", None)):
+            self.setUp(); self.ex.kind = kind; self.lines(6); ex, lock = os.path.join(self.d, "ex.txt"), os.path.join(self.d, "wallet.lock"); Path(ex).write_text("# mine\n5Miner0\n")
+            args = ("--pick", "fast", "--exclude", ex, "--wallet-lock", lock, "--max-flop", "1", "--per-miner", "9", "--max-fee-multiplier", "100")
+            os.mkdir(lock); p = self.run_(*args, "--cap", "4", "--tries", "2"); self.assertIn("the wallet was still in use", p.stdout); self.assertEqual((self.ex.asked, self.calls()), ([], []))      # nothing is asked before the wallet is free
+            os.rmdir(lock); p = self.run_(*args, "--cap", "4", "--tries", "2"); self.assertIn("cap of 4 opened sessions reached", p.stdout); self.assertEqual(len(self.calls()), 4, p.stdout); self.assertFalse(os.path.exists(lock))
+            p = self.run_(*args, "--cap", "8", "--tries", "2", mode="fail"); self.assertIn("2 tries used, giving up", p.stdout); rows = self.sql("SELECT line, miner, state FROM attempts"); self.assertEqual([r[2] for r in rows], ["settled"] * 4 + ["failed"] * 4)
+            self.assertEqual(len(set(rows)), 8); self.assertNotIn("5Miner0", self.calls()); self.assertFalse([x for x in self.ex.asked if "5Miner0" in x]); self.assertFalse(os.path.exists(lock))      # two tries, two miners
+            if pick: self.assertEqual(self.sql("SELECT pick FROM run_status"), [(pick,)])
+            n = len(self.ex.asked); p = self.run_("--pick", "fast", "--max-flop", "0.5", "--cap", "99", "--tries", "9"); self.assertIn("fewer than 3 eligible offers", p.stdout); self.assertEqual((len(self.calls()), len(self.ex.asked)), (8, n))          # no offer at that price: nobody to ask about
+    def test_a_failing_explorer_means_a_random_pick_and_says_so(self):
+        for kind, says in (("429", "HTTP 429"), ("500", "HTTP 500"), ("garbage", "an unreadable answer"), ("list", "an unreadable answer"), ("null", "an unreadable answer"), ("hangs", "no answer"), ("gone", "no answer")):
+            self.setUp(); self.lines(2); self.ex.kind = kind; t0 = time.monotonic(); p = self.run_("--pick", "fast", url="http://127.0.0.1:9" if kind == "gone" else None); took = time.monotonic() - t0
+            self.assertEqual((p.returncode, self.sql("SELECT line, state FROM attempts")), (0, [("l0", "settled"), ("l1", "settled")]), kind); self.assertEqual(len(self.calls()), 2); self.assertLess(took, 5, kind)          # SCORE_LIMIT, once
+            self.assertIn(f"The explorer gave no settlement times ({says}). Picking at random.", p.stdout, kind); pick, = self.sql("SELECT pick FROM run_status")[0]; self.assertIn(says, pick)
+            v = self.f.view(self.f.snapshot(self.db)); self.assertEqual(v["pick"], (f"The explorer gave no settlement times ({says}). Picking at random.", "amber")); self.assertLessEqual(len(self.ex.asked), 4 + 3)
+            plain = self.calls(); self.setUp(); self.lines(2); self.run_(); self.assertEqual(self.calls(), plain, kind)         # the same picks as --pick random
+    def test_a_scoring_error_never_stops_or_repeats_a_line(self):
+        for broken in ("f.settle_stats = None", "f.Speed.weights = None", "f.Speed.refresh = None", "f.Speed.save = None", "f.Speed.typical = None", "f.Speed.__init__ = None", "f.random.choices = None"):
+            self.setUp(); self.lines(2); p = subprocess.run([sys.executable, "-c", self.CODE.replace("f.main()", broken + "; f.main()"), TOOL, self.url, "20", "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", f"{sys.executable} {self.d}/cli", "--indexer", self.ix,
+                                        "--rpc", "http://127.0.0.1:9", "--gap", "0", "--pick", "fast"], env=dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log), cwd=self.d, capture_output=True, text=True, timeout=60)
+            self.assertEqual((p.returncode, len(self.calls()), self.sql("SELECT line, state FROM attempts")), (0, 2, [("l0", "settled"), ("l1", "settled")]), (broken, p.stderr))
+        for bad in ("not a database", None):                                                                # miners.db is someone else's file, or can't be written
+            self.setUp(); m = os.path.join(self.d, "miners.db"); Path(m).write_text(bad) if bad else os.mkdir(m); p = self.run_("--pick", "fast"); self.assertEqual((p.returncode, len(self.calls())), (0, 1), p.stderr); self.assertGreaterEqual(len(self.ex.asked), 5)
+            self.assertNotIn("at random", p.stdout); self.assertTrue(os.path.isdir(m) if not bad else Path(m).read_text() == bad)
+    def test_a_locked_miners_file_costs_no_time(self):
+        m = os.path.join(self.d, "m.db"); self.assertIsNone(self.f.Speed(m).refresh(["5Miner0"])); hold = sqlite3.connect(m, isolation_level=None); hold.execute("BEGIN EXCLUSIVE")
+        t0 = time.monotonic(); v = self.f.Speed(m); self.assertIsNone(v.refresh(["5Miner0"])); took = time.monotonic() - t0; hold.execute("ROLLBACK"); hold.close()
+        self.assertLess(took, 3); self.assertIsNotNone(v.score("5Miner0"))                                  # this run has its scores all the same
+    def test_some_answers_are_enough(self):
+        self.ex.kind = lambda m: "ok" if m == "5Miner0" else "500"; v = self.f.Speed(os.path.join(self.d, "m.db")); miners = [f"5Miner{i}" for i in range(5)]; self.assertIsNone(v.refresh(miners)); self.assertEqual(list(v.known), ["5Miner0"])
+        w = v.weights(self.f.db(self.db), [dict(miner=m) for m in miners]); self.assertEqual(len(set(w)), 1)                        # one known miner is the average itself
+        self.ex.kind = lambda m: "hangs" if m == "5Miner2" else "ok"; v = self.f.Speed(os.path.join(self.d, "m2.db")); t0 = time.monotonic(); self.assertIsNone(v.refresh(miners)); self.assertLess(time.monotonic() - t0, 3); self.assertEqual(sorted(v.known), ["5Miner0", "5Miner1", "5Miner3", "5Miner4"])
+    def test_after_a_failure_the_explorer_gets_a_pause(self):
+        v = self.f.Speed(os.path.join(self.d, "m.db")); self.ex.kind = "429"; self.assertEqual(v.refresh(["5Miner0", "5Miner1"]), "HTTP 429"); n = len(self.ex.asked); self.ex.kind = "ok"
+        self.assertEqual(v.refresh(["5Miner0"]), "HTTP 429"); self.assertEqual(len(self.ex.asked), n); v.known["5Miner1"] = dict(checked_ts=time.time(), n=0, fast=0, window=0, median=None); self.assertIsNone(v.refresh(["5Miner0", "5Miner1"])); self.assertEqual(len(self.ex.asked), n)
+        v.again = 0; self.assertIsNone(v.refresh(["5Miner0"])); self.assertEqual(len(self.ex.asked), n + 1); self.assertEqual(v.known["5Miner0"]["n"], 40)
+    def test_a_failing_explorer_is_not_asked_about_everyone(self):
+        many = [f"5Many{i}" for i in range(60)]
+        for kind, why, most in (("429", "HTTP 429", 8), ("500", "HTTP 500", 8)): self.setUp(); self.ex.kind = kind; self.assertEqual(self.f.Speed(os.path.join(self.d, "m.db")).refresh(many), why); self.assertLessEqual(len(self.ex.asked), most)
+        self.setUp(); n = []; self.ex.kind = lambda m: n.append(m) or ("429" if len(n) == 20 else "ok"); v = self.f.Speed(os.path.join(self.d, "m.db")); self.assertIsNone(v.refresh(many)); self.assertLessEqual(len(self.ex.asked), 24); self.assertGreaterEqual(len(v.known), 6)      # what it knew by then is used
+    def test_miners_lists_who_is_on_offer(self):
+        p = self.tool("miners", "--indexer", self.ix); self.assertEqual((p.returncode, p.stderr), (0, "")); rows = [l.split() for l in p.stdout.splitlines() if "5Miner" in l]
+        self.assertEqual(rows, [["100%", "1:00", "40", "1", "h", "1", "5Miner0"], ["100%", "1:40", "30", "3", "h", "1", "5Miner4"], ["25%", "7:00", "40", "1", "h", "1", "5Miner1"], ["0%", "-", "40", "1", "h", "1", "5Miner2"], ["-", "-", "3", "-", "1", "5Miner3"]])
+        for x in ("not a promise", "within 5 minutes", "5 miners", "6 questions"): self.assertIn(x, " ".join(p.stdout.split()))
+        self.assertFalse(os.path.exists(self.db)); self.assertEqual(self.calls(), []); self.assertTrue(p.stdout.isascii()); self.assertIn(" 0 questions", self.tool("miners", "--indexer", self.ix).stdout)       # no ledger, no session; the second time from miners.db
+        have = self.sql("SELECT * FROM miners", os.path.join(self.d, "miners.db")); self.assertEqual(len(have), 5); self.assertNotIn("5Buyer", str(have))                        # totals only
+        self.assertIn("No offers", self.tool("miners", "--indexer", self.ix, "--model", "qwen/other").stdout); self.setUp(); self.ex.kind = "429"; p = self.tool("miners", "--indexer", self.ix); self.assertIn("(HTTP 429)", p.stdout); self.assertEqual(len(re.findall(r"(?m)^ +- +- .*5Miner", p.stdout)), 5)
+    def test_pick_fast_needs_the_explorer(self):
+        p = self.run_("--pick", "fast", "--no-explorer"); self.assertNotEqual(p.returncode, 0); self.assertIn("--pick fast needs the explorer", p.stderr); self.assertFalse(os.path.exists(self.db)); self.assertNotEqual(self.run_("--pick", "best").returncode, 0)
+    def test_the_typical_time_in_the_view(self):
+        self.lines(1); Path(self.d, "ex.txt").write_text("5Miner1\n5Miner2\n5Miner3\n5Miner4\n"); p = self.run_("--pick", "fast", "--exclude", os.path.join(self.d, "ex.txt"), "--min-pool", "1"); self.assertEqual(self.sql("SELECT typical, pick FROM run_status"), [(60, "fast")], p.stdout)
+        st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=9, line="a", miner="5MinerAb", tries=3, cap=9, duration=1200, max_fee=50, lines='[{"id": "a"}]', typical=250, pick="fast"); snap = lambda **k: dict(V.snap(self, [dict(line="a", state="opening", ts=100, end_ts=None, miner="5MinerAb")], dict(st, **k), live="LIVE"), now=232)
+        v = self.f.view(snap()); self.assertEqual((v["typical"], v["pick"]), ("4:10", ("Fast miners are picked more often, by their public history. It is not a promise.", "grey"))); bare = self.f.view(snap(typical=None, pick=None)); self.assertEqual((bare["typical"], bare["pick"]), (None, None))
+        self.assertEqual({k: x for k, x in v.items() if k not in ("typical", "pick")}, {k: x for k, x in bare.items() if k not in ("typical", "pick")}); text = lambda v, w: ["".join(t for t, _ in ps) for ps in self.f.screen(v, w)]
+        for w in (40, 60, 80, 99, 100, 112, 126, 127, 132):
+            d = next(l for l in text(v, w) if "└ " in l); self.assertEqual("LIMIT 2:12 / 30:00   typical 4:10   EXPLORER –  " in d, w >= 100, (w, d)); self.assertEqual("ESCROW CAP" in d, w >= 117, (w, d)); self.assertIn("LIMIT 2:12 / 30:00", d); self.assertEqual("TIME USED: ■" in d, w >= 60); self.assertNotIn("typical", "".join(text(bare, w)))
+        info = "\n".join(text(v, 112)); self.assertIn("• Fast miners are picked more often, by their public history. It is not a promise.\n", info); self.assertEqual(info.count("typical"), 1)
+        for k in (dict(phase="between"), dict(phase="waiting_fee")): self.assertIsNone(self.f.view(snap(**k))["typical"])
+    def test_an_older_ledger_gets_the_new_status_columns(self):
+        c = self.f.db(self.db); [c.execute(f"ALTER TABLE run_status DROP COLUMN {k}") for k in ("pick", "typical")]; c.close(); self.assertIsNone(self.f.view(self.f.snapshot(self.db))["pick"]); self.run_("--pick", "fast"); self.assertEqual(self.sql("SELECT pick, phase FROM run_status"), [("fast", "stopped")])
+
 class V(unittest.TestCase):
     """The view model and helpers, in process."""
     @classmethod
