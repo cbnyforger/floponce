@@ -117,9 +117,10 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 `start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only
 reads the ledger and never spends.
 
-<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal. At the top: the floponce logo, a PAID RUN badge, the model, the ledger and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers and a fee multiplier of 12.3x. An IN SESSION card shows line-1 with its miner, try 1 of 3, an escrow cap of 0.9 FLOP, and 2:12 of the 30:00 time limit used. A table below it lists line-1 in session and two settled lines with their tokens; 3 of 8 lines are finished. At the bottom: what the run is doing now, and ctrl-c to stop it." width="100%"></p>
+<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal after a run that finished. At the top: the floponce name, a PAID RUN badge and the time, then SETTLED MAX 7.2 FLOP, 8 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines, hello-1 to hello-8, each settled on its first try with its miner, 0.9 FLOP at most, the time it took, its tokens and the note: reply accepted. Below: STATUS says DONE, end of the job file, 8 of 8 runnable lines finished; RECENT MINERS lists four miners with two settled sessions each; then LOG and INFO." width="100%"></p>
 
-This is a paid run during a session, with made-up data; `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
+This is a paid run after its last line, with made-up data: all eight lines settled, and every reply was accepted. `watch`
+shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
 [Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies or wallet details, and no
