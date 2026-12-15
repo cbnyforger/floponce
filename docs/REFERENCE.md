@@ -1,0 +1,132 @@
+# floponce reference
+
+The details behind the [README](../README.md). `python3 floponce.py run --help` lists every option.
+
+- [What a run does](#what-a-run-does)
+- [Job file fields](#job-file-fields)
+- [Work keys: one list of paid work for several tools](#work-keys-one-list-of-paid-work-for-several-tools)
+- [Sharing a wallet, and the public indexers](#sharing-a-wallet-and-the-public-indexers)
+- [The live view](#the-live-view)
+- [A `floponce` command](#a-floponce-command)
+
+## What a run does
+
+For each line, in order:
+
+1. Skip it if the ledger shows a settled session (done) or an open/unknown one (held, see below).
+2. Check the line against two guards and skip it if either fails:
+   - estimated compute ≤ `--max-gn` (240,000 G_n; prompt + `max_tokens` × the model's G_n per token);
+   - prompt ≤ `--ratio` × `max_tokens` (4×). Send prompts that need a real answer, not padding.
+3. Read live signed offers from the indexers (`--indexer`, default: hayesfloptribe.com and flopmesh.com). Keep offers
+   for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
+   `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
+4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
+   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one at random, write the attempt to the ledger,
+   then run the session.
+5. Record the outcome:
+
+| Outcome | Meaning | Next |
+|---|---|---|
+| `settled` | channel settled, reply stored | line done, never paid again |
+| `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
+| `failed` | no channel opened | retry on another miner, up to `--tries` |
+| `unknown` | a channel exists but the CLI didn't report a settle (or timed out) | **held**: check it yourself, then `resolve` |
+
+`--cap` (default 20) limits the opened sessions in a ledger, ever. Use a new `--db` for a new budget.
+
+Replies are checked for the page, not for payment. `render` shows a reply only if it is at least `--min-chars` long, at
+least 1/`--ratio` of the prompt, and not a copy of the prompt. There is no judge model.
+
+## Job file fields
+
+One JSON object per line. `id` and `prompt` are required. `id` must be unique and stable: it is what makes a line "paid
+once". `max_tokens`, `title`, `url` and `key` are optional; `title` and `url` appear on the rendered page.
+
+```json
+{"id": "issue-3744", "prompt": "Summarise this thread ...", "max_tokens": 1200, "title": "#3744: ...", "url": "https://..."}
+```
+
+[`examples/github_digest.py`](../examples/github_digest.py) builds a job file from a GitHub repo's newest issues:
+
+```
+python3 examples/github_digest.py --repo flop-labs/network --n 15 --skip-author your-login > digest.jsonl
+```
+
+## Work keys: one list of paid work for several tools
+
+Give a line a `key` for the unit of work, e.g. `"key": "gh:flop-labs/network#3742"`, and run with
+`--registry work.db`. The key is claimed in that file together with the ledger's open, so a rebuilt job file with new ids,
+a second ledger, or another tool that uses the same registry never pays the same work twice. A key is freed only when
+nothing was paid (offer gone, open refused, failed with no channel). The registry stores keys and states only, never
+prompts or replies. Pick keys that change when the work should be bought again (e.g. add a revision).
+
+## Sharing a wallet, and the public indexers
+
+- Leave `--gap` and `--wait` at their defaults when you use the public indexers. Each attempt reads one page (500 offers)
+  from each indexer.
+- One run per ledger at a time (a lock file next to the `--db` enforces it).
+- If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
+  folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
+  program must do the same. After a crash or a `kill`, remove the folder yourself once nothing uses the wallet.
+
+The tool runs `npx @flop-labs/cli@0.12.1`. Set `FLOPONCE_CLI_VERSION` to pin another release.
+
+## The live view
+
+`watch` is a read-only view of a ledger. It spends nothing and makes no network calls: it reads the local ledger
+(opened read-only) once a second, so it works for a run in another terminal, in tmux, or under launchd or cron.
+
+```
+python3 floponce.py watch                      # floponce.db in this directory; q or Ctrl-C quits
+python3 floponce.py watch --db other.db        # another ledger
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, under the run's log lines
+python3 floponce.py                            # bare, in a terminal, with an existing floponce.db: the same view
+```
+
+- Without a terminal (a pipe, cron, CI), `watch` prints one snapshot and exits; `--once` does that in a terminal too.
+  `run --live` without a terminal prints one note on stderr and otherwise runs exactly as without it.
+- Bare `floponce` opens the view only when stdout is a terminal and the ledger already exists. Otherwise it prints the
+  usage and exits 2, as before. It never creates a ledger.
+- With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
+  `TERM=dumb` are respected.
+
+Every state has the same layout, and the panels keep their place from session to session.
+
+What the labels mean:
+
+- **`PAID RUN`**: this screen belongs to a `run --live` that pays for its sessions. `watch` shows **`READ-ONLY: SPENDS
+  NOTHING`** instead, because it only reads the ledger, and a dry run shows **`DRY RUN: SPENDS NOTHING`**.
+- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up (the offer minimum, not a receipt). A session can
+  cost less. The chain has the real figures.
+- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
+- **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
+- **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
+  `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
+  appear only while a session runs. After the run it shows how many lines ended in each state. `INFO` has the same state line.
+- **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
+  session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
+  + 600 s), not progress. `#` is the time used so far, `.` the time left.
+- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` queued or refused.
+- **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
+- **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
+  wallet's channels, then `resolve` each line.
+- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
+- **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
+  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
+  them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+- The full layout needs about 113 columns and 60 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
+  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG and, last, the first card.
+- The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
+  variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
+
+## A `floponce` command
+
+The script has a shebang, so a symlink is enough (there is no package yet):
+
+```
+chmod +x floponce.py
+ln -s "$PWD/floponce.py" ~/.local/bin/floponce     # any directory on your PATH
+floponce watch
+```
+
+Keep `floponce_ui.py` next to `floponce.py` if you want the Rich view. Python follows the symlink to find it.

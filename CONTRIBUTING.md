@@ -45,5 +45,20 @@ Run the tests before a pull request:
 python3 -m unittest discover tests
 ```
 
-Ideas that fit: resumable parallel runs with a shared lock, more job builders in `examples/`, a JSON results schema,
-better offer parsing for new indexers.
+## Roadmap
+
+None of this is built yet.
+
+- [ ] **A full-screen Textual app**, like Claude Code's terminal UI: the line table, a detail pane for the selected line
+  (reply preview, channel, settle tx; hidden by default so screenshots stay clean), the log, and keys for `render` and
+  `export` (export asks before it overwrites `--out`). It stays **read-only**: a paid run is always a shell command,
+  never a keypress.
+- Later ideas, each starting with an issue:
+  - `run --parallel N` for real parallel lanes. One wallet in several CLI processes risks nonce clashes, and Ctrl-C
+    would leave several held lines.
+  - An event stream from the official CLI (e.g. `session run --events`), so the view can show open, serve and settle as
+    separate stages. floponce would pass such a flag only if the pinned CLI's `--help` lists it, because an unknown
+    flag fails the open, and that uses a try and a cap slot.
+  - A `pyproject.toml`, so that `pipx install` gives a `floponce` command.
+
+Ideas that fit: resumable parallel runs with a shared lock, more job builders in `examples/`, a JSON results schema, better offer parsing for new indexers.

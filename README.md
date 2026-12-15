@@ -2,137 +2,110 @@
 
 # floponce
 
-Run a JSONL file of requests on the [FLOP](https://github.com/flop-labs/network) testnet, **one paid session per line,
-each line paid once.**
+**Run a file of prompts on the [FLOP](https://github.com/flop-labs/network) testnet. Each line is one prompt, and once its
+session has settled, that line is never paid again.**
 
-- **One line = one paid session.** Each line becomes one direct session on the official FLOP CLI's signed-offer path
-  (`flop session run --via offer`), at that offer's minimum escrow. A local ledger records every open *before* it
-  happens, so a line with a settled session is never paid again, even after a crash or a re-run.
-- **Your wallet, your prompts.** You pay from your own testnet wallet. Every prompt is sent to a miner you don't control,
-  so send only text you are happy to make public. This is a local command-line tool, not a hosted service, and it never
-  spends from a shared wallet.
-- **Community tool, real spend.** It is not a FLOP Labs product. A settled session spends real testnet FLOP. A failed
-  open is retried on a different miner; a settled line stays settled, whatever the reply looks like.
+You pay from your own testnet wallet, through the official FLOP CLI. floponce is a community tool, not a FLOP Labs
+product.
 
-The repo comes with a one-line [`jobs.jsonl`](jobs.jsonl) to try first; replace it with your own requests.
+## Why we built it
 
-Defaults spend at most `--cap 20` sessions × `--max-flop 2` = **40 testnet FLOP** per ledger (escrow is the offer
-minimum, rounded up to 0.1 FLOP). Lower them for a first run.
+The official CLI runs one paid session at a time. It doesn't keep track of which of your prompts are already paid. With
+five prompts you can do that by hand. With fifty, or in a job that runs unattended, one crash or one careless retry can
+buy the same answer twice.
+
+floponce adds that missing memory. It writes every session to a local ledger *before* opening it, so after a crash, a
+Ctrl-C or a re-run it knows which lines are paid, which can still run, and which need a look first.
+
+**What you get**
+
+- **No double payment.** Re-run the same file as often as you like: settled lines are skipped.
+- **A spending limit.** By default a ledger opens at most 20 sessions at up to 2 testnet FLOP each, so 40 FLOP of escrow at
+  most. Chain fees come on top.
+- **A dry run** that reads the live offers, shows what it would pick and spends nothing.
+- **One page of results.** Replies are saved, and `render` puts them in a Markdown file.
+- **A live view** of the run, which also works from a second terminal.
+
+## Who it's for
+
+**You have a batch of prompts** (summaries, digests, translations, test questions)
+- Put them in one file, set a limit and start it with one command.
+- If the run stops halfway, start it again. Settled lines are skipped. A held line
+  stays held until you resolve it.
+
+**You run unattended jobs or build an agent**
+- A session with an unclear ending is put on hold instead of being paid again.
+- Your own tools can take turns with one wallet (`--wallet-lock`) and share a list of work that's already paid
+  (`--registry`). Each tool has to support this.
+
+**You run a miner**
+- Other people's prompts can reach you as paid sessions, at your offer's minimum. floponce picks at random from the
+  eligible offers, and by default opens at most 3 sessions per miner.
+- If you use floponce yourself, `--exclude` keeps your own miners out of the picks.
+
+**You build on FLOP or test it**
+- Every attempt is recorded with its miner, time, outcome and error, which helps when you report a bug.
+- The core is one Python file that uses only the standard library, under the MIT license. Runs go through the official CLI.
+
+## Quick start
+
+You need Python 3.10+, Node.js 22+ and a FLOP **testnet** wallet.
+
+**1. Get the tool and a wallet**
 
 ```
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run   # look first
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW
-python3 floponce.py status
-python3 floponce.py watch                       # in another terminal: a read-only live view of the run
-python3 floponce.py render --jobs jobs.jsonl --out results.md
-```
-
-## Requirements
-
-- Python 3.10+. The core, `floponce.py`, uses the standard library only. Optional: `pip install rich` for a nicer
-  live view (drawn by `floponce_ui.py`); without Rich the view uses its own plain renderer.
-- Node.js 22+ (the tool runs `npx @flop-labs/cli@0.12.1`; set `FLOPONCE_CLI_VERSION` to pin another release).
-- A funded FLOP **testnet** wallet (next section).
-
-## Wallet file
-
-floponce reads your wallet from an encrypted Polkadot JSON keystore. Create one with the official CLI, then ask the
-faucet for testnet FLOP:
-
-```
+git clone https://github.com/cbnyforger/floponce && cd floponce
 read -rs FLOP_PW && export FLOP_PW     # type a password of your choice, then Enter
 npx @flop-labs/cli@0.12.1 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW
 npx @flop-labs/cli@0.12.1 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
 ```
 
-Already have a testnet wallet? Save its exported keystore as `my-testnet-wallet.json`.
+Already have a testnet wallet? Save its exported keystore as `my-testnet-wallet.json`. Git ignores that file; never
+commit it. [`my-testnet-wallet.example.json`](my-testnet-wallet.example.json) shows its shape, without a real key.
 
-[`my-testnet-wallet.example.json`](my-testnet-wallet.example.json) shows the shape of the file. Its `encoded` field is a
-placeholder, not a key. Git ignores `my-testnet-wallet.json`. Never commit that file, and never put a real key in the
-example.
-
-## Job file
-
-One JSON object per line:
+**2. Write your prompts** in [`jobs.jsonl`](jobs.jsonl), one per line. The repo comes with one line to try first.
 
 ```json
-{"id": "issue-3744", "prompt": "Summarise this thread ...", "max_tokens": 1200, "title": "#3744: ...", "url": "https://..."}
+{"id": "issue-3744", "prompt": "Summarise this thread ...", "max_tokens": 1200}
 ```
 
-`id` and `prompt` are required; `id` must be unique and stable (it is what makes a line "paid once"). `max_tokens`,
-`title` and `url` are optional; `title` and `url` appear on the rendered page.
+Every `id` must be unique, and must stay the same when you run the file again. It's how floponce knows a line is paid.
 
-**Work keys (optional).** Give a line a `key` for the unit of work, e.g. `"key": "gh:flop-labs/network#3742"`, and run with
-`--registry work.db`. The key is claimed in that file together with the ledger's open, so a rebuilt job file with new ids,
-a second ledger, or another tool that uses the same registry never pays the same work twice. A key is freed only when
-nothing was paid (offer gone, open refused, failed with no channel). The registry stores keys and states only, never
-prompts or replies. Pick keys that change when the work should be bought again (e.g. add a revision).
-
-[`examples/github_digest.py`](examples/github_digest.py) builds a job file from a GitHub repo's newest issues:
+**3. Look first, then run**
 
 ```
-python3 examples/github_digest.py --repo flop-labs/network --n 15 --skip-author your-login > digest.jsonl
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --live
 ```
 
-## What a run does
-
-For each line, in order:
-
-1. Skip it if the ledger shows a settled session (done) or an open/unknown one (held, see below).
-2. Check the line against two guards and skip it if either fails:
-   - estimated compute ≤ `--max-gn` (240,000 G_n; prompt + `max_tokens` × the model's G_n per token);
-   - prompt ≤ `--ratio` × `max_tokens` (4×). Send prompts that need a real answer, not padding.
-3. Read live signed offers from the indexers (`--indexer`, default: hayesfloptribe.com and flopmesh.com). Keep offers
-   for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
-   `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
-4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
-   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one at random, write the attempt to the ledger,
-   then run the session.
-5. Record the outcome:
-
-| Outcome | Meaning | Next |
-|---|---|---|
-| `settled` | channel settled, reply stored | line done, never paid again |
-| `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
-| `failed` | no channel opened | retry on another miner, up to `--tries` |
-| `unknown` | a channel exists but the CLI didn't report a settle (or timed out) | **held**: check it yourself, then `resolve` |
-
-`--cap` (default 20) limits the opened sessions in a ledger, ever. Use a new `--db` for a new budget.
-
-Replies are checked for the page, not for payment. `render` shows a reply only if it is at least `--min-chars` long, at
-least 1/`--ratio` of the prompt, and not a copy of the prompt. There is no judge model.
-
-## Held lines
-
-If a run is interrupted, or a channel opened without a reported settle, the line is held so it can't be paid twice.
-Look the channel up (`flop channel ...`, or an explorer), then either:
+**4. Read the results**
 
 ```
-python3 floponce.py resolve issue-3744 --settled   # it did settle: keep the line done
-python3 floponce.py resolve issue-3744 --retry     # it did not: the line may run again
+python3 floponce.py status
+python3 floponce.py render --jobs jobs.jsonl --out results.md
 ```
 
-## Watching a run
+## Before you spend
 
-`watch` is a read-only view of a ledger. It spends nothing and makes no network calls: it reads the local ledger
-(opened read-only) once a second, so it works for a run in another terminal, in tmux, or under launchd or cron.
+- **It spends real testnet FLOP.** Set your own limit with `--cap` (sessions) and `--max-flop` (FLOP per session). For a
+  first test, use `--cap 1`. Failed and held sessions count toward the cap; refused ones don't.
+- **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
+- **Some lines need your decision.** If a session opened but didn't report a settle, its line is **held**, so it can't be
+  paid twice. Look up the channel, then tell floponce what happened:
 
-```
-python3 floponce.py watch                      # floponce.db in this directory; q or Ctrl-C quits
-python3 floponce.py watch --db other.db        # another ledger
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, under the run's log lines
-python3 floponce.py                            # bare, in a terminal, with an existing floponce.db: the same view
-```
+  ```
+  python3 floponce.py resolve issue-3744 --settled   # it was paid: the line is done
+  python3 floponce.py resolve issue-3744 --retry     # it was not: the line may run again
+  ```
 
-- Without a terminal (a pipe, cron, CI), `watch` prints one snapshot and exits; `--once` does that in a terminal too.
-  `run --live` without a terminal prints one note on stderr and otherwise runs exactly as without it.
-- Bare `floponce` opens the view only when stdout is a terminal and the ledger already exists. Otherwise it prints the
-  usage and exits 2, as before. It never creates a ledger.
-- With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
-  `TERM=dumb` are respected.
+- **Keep it honest.** Use one wallet per operator, never pay your own miners, and don't resend the same work to inflate
+  spend.
 
-The built-in renderer during a session, on a test ledger (fake miners). With Rich it has colour, line-drawing boxes, `■` and
-`□` tiles and the block-letter name. Every state has this layout, and the panels keep their place from session to session:
+## Watch a run
+
+`run --live` shows the view during a run. `python3 floponce.py watch` shows it in another terminal; it only reads the
+ledger and never spends. This is the top of a `run --live` view during a session, on a test
+ledger with made-up miners. `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
 ```
 floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
@@ -159,100 +132,17 @@ SETTLED MAX                   CAP                              POOL             
 |   LINES  ####...   3 of 7 runnable lines finished                                                |
 |   3 settled, 1 in session, 3 queued                                                              |
 +--------------------------------------------------------------------------------------------------+
-
--- RECENT MINERS  one session at a time, not parallel lanes ----------------------------------------
-5Miner4F 1 in session   5Miner1b 1 settled   5Miner3d 1 settled   5Miner0a 1 settled
-
--- LOG  from the ledger ----------------------------------------------------------------------------
-11:33:43  issue-3747  opened on 5Miner4F, escrow cap 1.0
-11:30:56  issue-3746  settled, 655 tokens, finish stop
-11:27:56  issue-3746  opened on 5Miner1b, escrow cap 1.0
-11:27:36  issue-3745  settled, 702 tokens, finish length
-11:24:26  issue-3745  opened on 5Miner3d, escrow cap 1.0
-
--- INFO --------------------------------------------------------------------------------------------
-* SETTLED MAX is the offer minimum, not a receipt
-* CAP counts failed and held lines
-* last event 11:33:43  |  LIVE (pid ok)
-* issue-3747 in session on 5Miner4F: 2:13 of 30:00; no progress until the CLI exits
-* a line in session stays HELD until resolve
-
-----------------------------------------------------------------------------------------------------
- ctrl-c  stop the run
 ```
 
-What the labels mean:
+For colour, run `pip install rich`. The view never shows replies, channels or wallet details, so a screenshot is safe to
+share.
 
-- **`PAID RUN`**: this screen belongs to a `run --live` that pays for its sessions. `watch` shows **`READ-ONLY: SPENDS
-  NOTHING`** instead, because it only reads the ledger, and a dry run shows **`DRY RUN: SPENDS NOTHING`**.
-- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up (the offer minimum, not a receipt). A session can
-  cost less. The chain has the real figures.
-- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
-- **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
-- **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
-  `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
-  appear only while a session runs. After the run it shows how many lines ended in each state. `INFO` has the same state line.
-- **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
-  session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
-  + 600 s), not progress. `#` is the time used so far, `.` the time left.
-- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` queued or refused.
-- **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
-- **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
-  wallet's channels, then `resolve` each line.
-- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
-- **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
-  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
-  them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 113 columns and 60 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
-  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG and, last, the first card.
-- The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
-  variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
+## More
 
-## A `floponce` command
-
-The script has a shebang, so a symlink is enough (there is no package yet):
-
-```
-chmod +x floponce.py
-ln -s "$PWD/floponce.py" ~/.local/bin/floponce     # any directory on your PATH
-floponce watch
-```
-
-Keep `floponce_ui.py` next to `floponce.py` if you want the Rich view. Python follows the symlink to find it.
-
-## Etiquette
-
-- Don't loop the same lines to inflate spend. Re-running a finished job does nothing, by design.
-- If you also run miners, list their addresses in an `--exclude` file. Paying your own miners is self-dealing.
-- Keep one wallet per operator.
-- Leave `--gap` and `--wait` at their defaults when you use the public indexers. Each attempt reads one page (500 offers)
-  from each indexer.
-- One run per ledger at a time (a lock file next to the `--db` enforces it).
-- If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
-  folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
-  program must do the same. After a crash or a `kill`, remove the folder yourself once nothing uses the wallet.
-
-## Roadmap
-
-- [ ] **A full-screen Textual app**, like Claude Code's terminal UI: the line table, a detail pane for the selected line
-  (reply preview, channel, settle tx; hidden by default so screenshots stay clean), the log, and keys for `render` and
-  `export` (export asks before it overwrites `--out`). It stays **read-only**: a paid run is always a shell command,
-  never a keypress.
-- Later ideas, each starting with an issue:
-  - `run --parallel N` for real parallel lanes. One wallet in several CLI processes risks nonce clashes, and Ctrl-C
-    would leave several held lines.
-  - An event stream from the official CLI (e.g. `session run --events`), so the view can show open, serve and settle as
-    separate stages. floponce would pass such a flag only if the pinned CLI's `--help` lists it, because an unknown
-    flag fails the open, and that uses a try and a cap slot.
-  - A `pyproject.toml`, so that `pipx install` gives a `floponce` command.
-
-## Contributing
-
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Run the offline tests with
-`python3 -m unittest discover tests` (a fake CLI and indexer, no wallet, no network).
-
-## License
-
-MIT
+- **[Reference](docs/REFERENCE.md):** what a run does step by step, all outcomes, every label in the live view, sharing a
+  wallet or a work list between tools.
+- **[Example](examples/github_digest.py):** build a job file from a GitHub repo's newest issues.
+- **[Contributing](CONTRIBUTING.md):** how to help, and what's on the roadmap.
+- **License:** MIT
 
 <p align="center"><img src="assets/floponce-header.png" alt="floponce: one ask → one op → paid once, full stop. A community tool for the FLOP testnet, not a FLOP Labs product." width="100%"></p>
