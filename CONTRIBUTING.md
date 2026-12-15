@@ -8,7 +8,13 @@ Thanks for helping. A few rules keep this tool safe to run with real testnet FLO
 - **Use the official CLI only.** Sessions go through `@flop-labs/cli session run --via offer`. No patched SDKs, no
   forced opens, no raw transactions.
 - **Keep the guards.** The G_n ceiling and the prompt ≤ ratio × answer rule stay on by default.
-- **Standard library only** for `floponce.py`, so it runs anywhere Python 3.10+ does.
+- **Standard library only** for `floponce.py`, so it runs anywhere Python 3.10+ does. The one optional extra is
+  `floponce_ui.py`, which may import Rich; `floponce.py` must keep working without it.
+- **Keep the view read-only.** `watch` and `run --live` open the ledger read-only, never call `db()`, never touch the
+  run's lock file and make no network calls. A paid run is started from the shell, never from the view. The view never
+  shows a reply, a channel, the keystore path, the password variable or the command line.
+- **Keep `run`'s output.** Unattended jobs read it. `tests/golden_run.txt` holds what `run` printed for a set of
+  scenarios; a change to it needs a reason in the pull request.
 - No secrets, wallet files or ledgers in commits. `*.db` and files named `*wallet*.json` or `*keystore*.json` are
   git-ignored; keep any other keystore outside the repo.
 

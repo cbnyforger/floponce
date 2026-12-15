@@ -19,12 +19,14 @@ minimum, rounded up to 0.1 FLOP). Lower them for a first run.
 python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run   # look first
 python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW
 python3 floponce.py status
+python3 floponce.py watch                       # in another terminal: a read-only live view of the run
 python3 floponce.py render --jobs jobs.jsonl --out results.md
 ```
 
 ## Requirements
 
-- Python 3.10+ (standard library only).
+- Python 3.10+. The core, `floponce.py`, uses the standard library only. Optional: `pip install rich` for a nicer
+  live view (drawn by `floponce_ui.py`); without Rich the view uses its own plain renderer.
 - Node.js 22+ (the tool runs `npx @flop-labs/cli@0.12.1`; set `FLOPONCE_CLI_VERSION` to pin another release).
 - A funded FLOP **testnet** wallet as a Polkadot JSON keystore. See the FLOP docs for `flop wallet` and the faucet.
 
@@ -89,6 +91,88 @@ python3 floponce.py resolve issue-3744 --settled   # it did settle: keep the lin
 python3 floponce.py resolve issue-3744 --retry     # it did not: the line may run again
 ```
 
+## Watching a run
+
+`watch` is a read-only view of a ledger. It spends nothing and makes no network calls: it reads the local ledger
+(opened read-only) once a second, so it works for a run in another terminal, in tmux, or under launchd or cron.
+
+```
+python3 floponce.py watch                      # floponce.db in this directory; q or Ctrl-C quits
+python3 floponce.py watch --db other.db        # another ledger
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, under the run's log lines
+python3 floponce.py                            # bare, in a terminal, with an existing floponce.db: the same view
+```
+
+- Without a terminal (a pipe, cron, CI), `watch` prints one snapshot and exits; `--once` does that in a terminal too.
+  `run --live` without a terminal prints one note on stderr and otherwise runs exactly as without it.
+- Bare `floponce` opens the view only when stdout is a terminal and the ledger already exists. Otherwise it prints the
+  usage and exits 2, as before. It never creates a ledger.
+- With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
+  `TERM=dumb` are respected.
+
+The built-in renderer, on a test ledger (fake miners):
+
+```
+floponce  READ-ONLY  spends nothing   db floponce.db   LIVE (pid ok)   qwen3-14b   12:04:31
+settled max 4.0 FLOP (offer minimum, not a receipt)
+cap 7/20 opened (failed and held count)   pool 14 eligible
+fee 1.2x (waits >50x)   13 lines: 4 settled 1 held 1 running 2 skipped 5 queued
+[####################------------------------]  5 of 11 runnable lines finished (1 held)
+
+NOW  issue-3747  IN SESSION  5Miner4e  escrow cap 1.0  try 1/3
+     [###---------------------]  4:12 of 30:00 (the CLI's time limit)
+     one step: open + serve + settle. No progress until the CLI exits.
+
+ line        state       try  miner     max FLOP   took  tokens  note
+ issue-3747  running     1/3  5Miner4e       1.0   4:12       -  in flight, not settled
+ issue-3746  HELD        1/3  5Miner1b       1.0   2:25       -  unknown: CLI still running after 1
+ issue-3748  settled     1/3  5Miner0a       1.0   1:58     702  reply accepted (length)
+ issue-3745  settled     2/3  5Miner3d       1.0   1:58     640  reply accepted (stop); 1 earlier t
+ issue-3744  settled     1/3  5Miner0a       1.0   2:14     812  reply accepted (stop)
+ issue-3743  settled     1/3  5Miner2c       1.0   1:40      41  reply NOT accepted: reply too shor
+ issue-3749  skipped       -  -                -      -       -  ~262,410 G_n planned (> 240,000):
+ issue-3750  skipped       -  -                -      -       -  prompt ~3100 tokens is more than 4
+ issue-3751  queued      0/3  -                -      -       -
+ issue-3752  queued      0/3  -                -      -       -
+ ... 3 more lines
+
+recent miners, one session at a time (not parallel lanes)
+ 5Miner4e 1 running   5Miner0a 2 settled   5Miner1b 1 held 1 failed   5Miner3d 1 settled   5Miner2c
+
+log (from the ledger)
+ 12:00:19  issue-3747  opened on 5Miner4e, escrow cap 1.0
+ 12:00:16  issue-3746  unknown: CLI still running after 1800 s (killed): check the wallet's channel
+ 12:00:09  issue-3748  settled, 702 tokens, finish length
+ 11:58:11  issue-3748  opened on 5Miner0a, escrow cap 1.0
+ 11:57:51  issue-3746  opened on 5Miner1b, escrow cap 1.0
+```
+
+What the labels mean:
+
+- **`settled max … FLOP (offer minimum, not a receipt)`**: the escrow caps of the settled sessions, added up. A
+  session can cost less. The chain has the real figures.
+- **`cap n/N opened (failed and held count)`**: what `--cap` counts: every open except a refused one.
+- **`IN SESSION … No progress until the CLI exits`**: the official CLI reports nothing while a session runs (open, serve
+  and settle are one step), so the bar is elapsed time against the CLI's time limit (`--duration` + 600 s), not progress.
+- **`recent miners, one session at a time`**: floponce runs one session at a time. These are not parallel lanes.
+- **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
+  stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, they are on the loudest line:
+  a new run skips them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+- The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
+  variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
+
+## A `floponce` command
+
+The script has a shebang, so a symlink is enough (there is no package yet):
+
+```
+chmod +x floponce.py
+ln -s "$PWD/floponce.py" ~/.local/bin/floponce     # any directory on your PATH
+floponce watch
+```
+
+Keep `floponce_ui.py` next to `floponce.py` if you want the Rich view. Python follows the symlink to find it.
+
 ## Etiquette
 
 - Don't loop the same lines to inflate spend. Re-running a finished job does nothing, by design.
@@ -97,6 +181,20 @@ python3 floponce.py resolve issue-3744 --retry     # it did not: the line may ru
 - Leave `--gap` and `--wait` at their defaults when you use the public indexers. Each attempt reads one page (500 offers)
   from each indexer.
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
+
+## Roadmap
+
+- [ ] **A full-screen Textual app**, like Claude Code's terminal UI: the line table, a detail pane for the selected line
+  (reply preview, channel, settle tx; hidden by default so screenshots stay clean), the log, and keys for `render` and
+  `export` (export asks before it overwrites `--out`). It stays **read-only**: a paid run is always a shell command,
+  never a keypress.
+- Later ideas, each starting with an issue:
+  - `run --parallel N` for real parallel lanes. One wallet in several CLI processes risks nonce clashes, and Ctrl-C
+    would leave several held lines.
+  - An event stream from the official CLI (e.g. `session run --events`), so the view can show open, serve and settle as
+    separate stages. floponce would pass such a flag only if the pinned CLI's `--help` lists it, because an unknown
+    flag fails the open, and that uses a try and a cap slot.
+  - A `pyproject.toml`, so that `pipx install` gives a `floponce` command.
 
 ## Contributing
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """floponce: run a JSONL file of requests on the FLOP testnet, one paid direct session per line, each line paid once.
 
-    floponce.py run jobs.jsonl --keystore wallet.json [--password-env FLOP_PW] [options]
+    floponce.py run jobs.jsonl --keystore wallet.json [--password-env FLOP_PW] [--live] [options]
+    floponce.py watch [--db floponce.db]     # read-only live view of a run (another terminal, tmux, launchd)
+    floponce.py                              # in a terminal, with an existing floponce.db: the same view
     floponce.py status [--db floponce.db]
     floponce.py render --out results.md      # accepted replies as a markdown page
     floponce.py export --out results.jsonl   # every line with its outcome
@@ -10,9 +12,9 @@
 Every session goes through the official FLOP CLI (`npx @flop-labs/cli session run --via offer`), paid from YOUR wallet,
 at the matching signed offer's minimum escrow. The ledger (SQLite) is written before each open, so a crash or a restart
 can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
-Python 3.10+, standard library only; Node.js >= 22 for the CLI.
+Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, fcntl, json, math, os, random, re, sqlite3, subprocess, sys, time, urllib.request
+import argparse, fcntl, json, math, os, random, re, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
@@ -198,10 +200,11 @@ def note(c, **f):
         pass
 
 def cmd_run(a):
-    jobs = load_jobs(a.jobs); c = db(a.db)
+    jobs = load_jobs(a.jobs)
     lockf = open(a.db + ".lock", "w")                      # one run per ledger: a second process could pass the same checks
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: sys.exit(f"another floponce run holds {a.db}.lock; wait for it or use another --db")
+    c = db(a.db)                                           # after the lock: a refused run doesn't even migrate the schema
     exclude = set()
     for f in a.exclude or []:
         exclude |= {l.split()[0] for l in open(f) if l.strip() and not l.startswith("#")}
@@ -215,19 +218,28 @@ def cmd_run(a):
     status_begin(c, a, verdicts)
     st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
     def stop(msg): log(msg); st["stop"] = msg
+    shown = None                                           # --live: the same read-only view, drawn under the log lines
+    if a.live and not terminal_ok(): print("floponce: --live needs a terminal; running without the live view", file=sys.stderr)
     try:
+        if a.live and terminal_ok():                       # advisory: a view that fails never stops the run
+            real = sys.stdout
+            try: v = live_view(a.db, a.plain, "live"); v.__enter__(); shown = v; sys.stdout = SafeOut(sys.stdout, real)
+            except Exception as e:
+                sys.stdout = real; real.write("\x1b[?25h")
+                print(f"floponce: live view unavailable ({type(e).__name__}); running without it", file=sys.stderr)
         for j in todo:
-            note(c, phase="between", line=j["id"], miner=None, escrow=None, note=None)
             while True:
                 state, rows = line_state(c, j["id"])
                 if state != "open":
                     msg = 'done' if state == 'done' else 'held (outcome unknown; see status)'
-                    log(f"{j['id']}: {msg}"); note(c, note=msg); break
+                    log(f"{j['id']}: {msg}"); note(c, phase="between", line=j["id"], miner=None, escrow=None, note=msg); break
                 tries = sum(1 for r in rows if r[0] not in ("noffer",))
-                if tries >= a.tries: log(f"{j['id']}: {tries} tries used, giving up"); note(c, note=f"{tries} tries used, giving up"); break
+                if tries >= a.tries:
+                    log(f"{j['id']}: {tries} tries used, giving up")
+                    note(c, phase="between", line=j["id"], miner=None, escrow=None, note=f"{tries} tries used, giving up"); break
                 if opened() >= a.cap: stop(f"cap of {a.cap} opened sessions reached"); return
                 tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
-                note(c, phase="reading_offers", note="reading signed offers")
+                note(c, phase="reading_offers", line=j["id"], miner=None, escrow=None, note="reading signed offers")
                 pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
                         if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
                 note(c, pool=len(pool))
@@ -263,7 +275,7 @@ def cmd_run(a):
                                     "VALUES(?,?,?,?,?,?,?,?,?)", (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"],
                                                                   "opening", len(j["prompt"]), math.ceil(planned_gn(a, j)))).lastrowid
                     c.execute("COMMIT")
-                except BaseException:                              # no session was started: undo, and free the key this run just claimed
+                except BaseException:      # the CLI was never started, so nothing can have been paid: free the key this run just claimed
                     try: c.execute("ROLLBACK")
                     except sqlite3.Error: pass
                     if claimed: settle_key(reg, j["key"], "failed")
@@ -299,6 +311,10 @@ def cmd_run(a):
         raise
     finally:
         note(c, phase="stopped", stop_reason=st["stop"])
+        if shown:
+            if isinstance(sys.stdout, SafeOut): sys.stdout = sys.stdout.view
+            try: shown.__exit__(None, None, None)
+            except Exception: pass
 
 def cmd_status(a):
     c = db(a.db)
@@ -342,6 +358,307 @@ def cmd_export(a):
             f.write(json.dumps(dict(id=lid, state=st, model=model, channel=ch, settle_tx=tx, reply=reply)) + "\n")
     print(f"wrote {a.out}")
 
+# ---------- watch: a read-only view of a ledger ----------
+# The viewer opens the ledger read-only and never calls db() (no CREATE, ALTER or journal change). It never touches
+# <db>.lock: a probe at the moment a run starts would make that run exit. It makes no network call. It shows miners as
+# 8-character prefixes and never a reply, channel, keystore path, password variable or command line. (SQLite itself may
+# create the empty -wal/-shm side files of a WAL ledger for a read-only reader; the ledger file is never written.)
+# Best effort, since the viewer never knows the keystore path or the variable name: paths (/x, ~/x, ./x, ../x), file names
+# like wallet.json, the name after "environment variable ...:" (the CLI says "keystore password environment variable
+# is unset: NAME"), and an upper-case name shortly after "env" or "password".
+PATHLIKE = re.compile(r"(?<![\w:/.~-])(?:~|\.{1,2})?/[^\s'\"`,;)]+|(?<![\w/.~-])[\w.-]+(?:/[\w.-]+)*\.(?:json|key|pem|txt|env)\b")
+ENVLIKE = re.compile(r"((?i:environment variable)[^:\n]{0,24}:\s*)[`'\"]?[\w.-]+|((?i:env|password)[^\n]{0,40}?)\b[A-Z][A-Z0-9_]{2,}\b")
+def scrub(s):
+    """Text from the CLI or a ledger, safe to show: no control characters, file paths or environment variable names."""
+    s = PATHLIKE.sub("<path>", re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(s or "")))
+    return ENVLIKE.sub(lambda m: (m.group(1) or m.group(2)) + "<env>", s)
+
+_starts = {}
+def proc_start(pid):
+    """When process `pid` started (epoch s, from ps), or None. Re-read every 5 s, so a recycled pid is noticed."""
+    t, at = _starts.get(pid, (None, 0))
+    if time.time() - at > 5:
+        try:
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                                 env=dict(os.environ, LC_ALL="C")).stdout
+            t = time.mktime(time.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y")) if out.strip() else None
+        except Exception:
+            t = None
+        _starts[pid] = (t, time.time())
+    return t
+
+def liveness(rs):
+    """LIVE, LIVE? (alive, start time unknown), STALE (no stop record and the run's process is gone), DONE, or None."""
+    if not rs: return None
+    if rs.get("phase") == "stopped": return "DONE"
+    try: pid = int(rs.get("pid") or 0)
+    except (TypeError, ValueError): return "STALE"
+    if pid <= 1: return "STALE"                            # kill(0) or kill(-1) would signal a whole process group
+    try: os.kill(pid, 0)
+    except OSError: _starts.pop(pid, None); return "STALE"   # gone, or another user's process (EPERM): not this run
+    t = proc_start(pid)
+    if t is None: return "LIVE?"
+    return "LIVE" if t <= (rs.get("started_ts") or 0) + 5 else "STALE"     # started after the run did: a recycled pid
+
+ATT_COLS = ("id", "line", "ts", "miner", "model", "escrow", "state", "detail") + tuple(k for k, _ in NEW_COLS)
+def snapshot(path):
+    """What the view needs, from the ledger opened read-only (an older ledger reads as NULL for the 0.2 columns)."""
+    c = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True)
+    try:
+        have = {r[1] for r in c.execute("PRAGMA table_info(attempts)")}
+        sel = ", ".join(k if k in have else f"NULL AS {k}" for k in ATT_COLS)
+        att = [dict(zip(ATT_COLS, r)) for r in c.execute(f"SELECT {sel} FROM attempts ORDER BY id")] if have else []
+        rs = None
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_status'").fetchone():
+            cur = c.execute("SELECT * FROM run_status WHERE id=1"); row = cur.fetchone()
+            if row: rs = dict(zip([d[0] for d in cur.description], row))
+    finally:
+        c.close()
+    return dict(db=os.path.basename(path), now=time.time(), attempts=att, status=rs, live=liveness(rs))
+
+def clock(t): return time.strftime("%H:%M:%S", time.localtime(t)) if t else "--:--:--"
+def mmss(s): return f"{int(s) // 60}:{int(s) % 60:02d}" if s is not None and s >= 0 else "-"
+LIVE_LABEL = {"LIVE": "LIVE (pid ok)", "LIVE?": "LIVE? (pid ok, start time unknown)", "STALE": "STALE (run gone, no stop record)",
+              "DONE": "DONE", None: "no run status (older ledger, or no run yet)"}
+
+def view(s, rows=12, mode="watch"):
+    """The view model both renderers draw. Every state is a word; labels say what the numbers are and are not."""
+    rs, att, live, t_now = s["status"] or {}, s["attempts"], s["live"], s["now"]
+    alive = live in ("LIVE", "LIVE?"); tries = rs.get("tries"); by = {}
+    for x in att: by.setdefault(x["line"], []).append(x)
+    try: listed = [x for x in json.loads(rs.get("lines") or "[]") if isinstance(x, dict) and "id" in x]
+    except ValueError: listed = []
+    guards = {x["id"]: x.get("guard") for x in listed}
+    order = [x["id"] for x in listed] + [l for l in by if l not in guards]
+    cur = rs.get("line") if alive else None; phase = rs.get("phase")
+    out = []
+    for i, lid in enumerate(order):
+        xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]
+        r = dict(line=scrub(lid), state="queued" if alive else "not run", try_=f"{len(real)}/{tries}" if tries else str(len(real)),
+                 miner="-", max="-", took="-", tokens="-", note="", ts=xs[-1]["ts"] if xs else 0, i=i)
+        def use(x, took_to=None):
+            end = x["end_ts"] or took_to
+            r.update(miner=scrub(x["miner"] or "-")[:8], max=f"{x['escrow']:.1f}" if x["escrow"] is not None else "-",
+                     took=mmss(end - x["ts"]) if end and x["ts"] else "-",
+                     tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "-")
+        if "settled" in st:
+            x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
+            if x["end_ts"] is None: r["note"] = "settled (no reply verdict recorded)"           # written by floponce 0.1
+            elif x["reply_note"]: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"])
+            else: r["note"] = "reply accepted" + (f" ({scrub(x['finish_reason'])})" if x["finish_reason"] else "")
+            if len(real) > 1: r["note"] += f"; {len(real) - 1} earlier tr{'y' if len(real) == 2 else 'ies'} failed"
+        elif lid == cur and phase == "in_session" and "opening" in st:
+            use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="running", note="in flight, not settled")
+        elif "opening" in st or "unknown" in st:
+            x = [x for x in xs if x["state"] in ("opening", "unknown")][-1]; use(x); r["state"] = "HELD"
+            r["note"] = ("interrupted, outcome unknown" if x["state"] == "opening" else "unknown: " + scrub(x["detail"])) + \
+                        ": check the wallet's channels, then resolve"
+        elif guards.get(lid):
+            r.update(state="skipped", try_="-", note=scrub(guards[lid]))
+        else:
+            if real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and len(real) >= tries else "") + scrub(real[-1]["detail"]))
+            elif xs: use(xs[-1]); r.update(state="refused", miner="-", max="-", took="-",
+                                           note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
+            if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "between", "starting"):
+                r["state"] = "waiting" if phase.startswith("waiting") else "next"
+        out.append(r)
+    rank = {"running": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "queued": 5, "not run": 5}
+    shown = sorted(out, key=lambda r: (rank.get(r["state"], 3), -r["ts"] if rank.get(r["state"], 3) == 3 else r["i"]))
+    count = {}
+    for r in out:
+        k = {"next": "queued", "waiting": "queued", "HELD": "held"}.get(r["state"], r["state"]); count[k] = count.get(k, 0) + 1
+    held = [r["line"] for r in out if r["state"] == "HELD"]
+    opened = sum(1 for x in att if x["state"] != "noffer")
+    settled_max = sum(x["escrow"] or 0 for x in att if x["state"] == "settled")
+    model = (rs.get("model") or (att[-1]["model"] if att else None) or "-").split("/")[-1]
+    fee = rs.get("fee"); mf = rs.get("max_fee")
+    fee_txt = ("fee - (dry run)" if rs.get("dry_run") else f"fee {fee:.1f}x" if fee is not None else "fee ?") + (f" (waits >{mf:g}x)" if mf else "")
+    v = dict(db=scrub(s["db"]), live=live, live_label=LIVE_LABEL.get(live, str(live)), model=scrub(model), clock=clock(t_now),
+             cap_line=f"cap {opened}/{rs['cap']} opened" if rs.get("cap") is not None else f"{opened} opened",
+             money_line=f"settled max {settled_max:.1f} FLOP (offer minimum, not a receipt)",
+             pool=f"pool {rs['pool'] if rs.get('pool') is not None else '-'} eligible",
+             fee_line=f"{fee_txt}   {len(out)} lines: " +
+                      " ".join(f"{count[k]} {k}" for k in ("settled", "held", "running", "failed", "refused", "skipped", "queued", "not run") if count.get(k)),
+             progress=None, now=dict(head="", sub=None, bar=None, style=None), loud=None, rows=shown[:rows], more=max(0, len(shown) - rows),
+             miners=[], log=[], dry=bool(rs.get("dry_run")))
+    v["cap_line"] += " (failed and held count)   " + v.pop("pool")
+    runnable = len(out) - count.get("skipped", 0); fin = count.get("settled", 0) + count.get("held", 0) + count.get("failed", 0)
+    if rs.get("dry_run"): v["progress"] = None
+    elif runnable: v["progress"] = (fin, runnable, f"{fin} of {runnable} runnable lines finished" + (f" ({len(held)} held)" if held else ""))
+    n = v["now"]
+    if alive and phase == "in_session":
+        op = [x for x in by.get(cur, []) if x["state"] == "opening"]
+        el = t_now - op[-1]["ts"] if op else 0; lim = (rs.get("duration") or 0) + 600
+        n.update(head=f"NOW  {scrub(cur)}  IN SESSION  {scrub(rs.get('miner'))}  escrow cap {rs.get('escrow') or 0:.1f}" +
+                      (f"  try {len([x for x in by.get(cur, []) if x['state'] != 'noffer'])}/{tries}" if tries else ""),
+                 bar=(el, lim, f"{mmss(el)} of {mmss(lim)}"), sub="one step: open + serve + settle. No progress until the CLI exits.", style="live")
+    elif alive:
+        word = {"reading_offers": "READING OFFERS", "waiting_pool": "WAITING", "waiting_fee": "WAITING", "starting": "STARTING"}.get(phase, "")
+        n.update(head=f"NOW  {scrub(cur) or '-'}  {word + '  ' if word else ''}{scrub(rs.get('note')) or 'between lines'}", style="live")
+        if v["dry"]: n["sub"] = "dry run: nothing is opened or paid"
+    elif live == "DONE":
+        n.update(head=f"DONE  {scrub(rs.get('stop_reason')) or 'stopped'}  ({clock(rs.get('updated_ts'))})", style="done")
+    elif live == "STALE":
+        n.update(head=f"STALE  the run (pid {rs.get('pid')}) is gone and left no stop record (crash or kill); last phase {scrub(phase)}", style="stale")
+    else:
+        n.update(head="no run status in this ledger (an older floponce, or no run yet): attempts only", style="done")
+    if held and not alive:
+        v["loud"] = f"HELD: {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run skips these lines until you resolve them (see status)"
+    word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused"}
+    per = {}
+    for x in reversed(att[-40:]):
+        m = scrub(x["miner"] or "-")[:8]
+        w = word.get(x["state"]) or ("running" if x["line"] == cur and phase == "in_session" else "held")
+        per.setdefault(m, {}); per[m][w] = per[m].get(w, 0) + 1
+    v["miners"] = [m + " " + " ".join(f"{k} {w}" for w, k in d.items()) for m, d in list(per.items())[:6]]
+    ev = []
+    for x in att[-12:]:
+        m = scrub(x["miner"] or "-")[:8]
+        ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {m}, escrow cap {x['escrow'] or 0:.1f}"))
+        if x["state"] != "opening":
+            d = scrub(x["detail"])[:90]
+            txt = {"settled": "settled" + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
+                              (f", finish {scrub(x['finish_reason'])}" if x["finish_reason"] else ""),
+                   "failed": f"failed: {d}", "unknown": f"unknown: {d}", "noffer": f"refused before a channel: {d}"}.get(x["state"], scrub(x["state"]))
+            ev.append((x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
+    ev.sort(reverse=True)
+    v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # the run's current note is in the NOW block
+    v["footer"] = {"watch": "q quit | a paid run is always a shell command: floponce.py run JOBS --keystore wallet.json",
+                   "live": "Ctrl-C stops the run; a line in session stays HELD until resolve"}.get(mode)
+    return v
+
+def plain(v, width=100, color=False):
+    """The view as ASCII lines cropped to `width`; with color, SGR styles only repeat what the words already say."""
+    out = []
+    def add(text="", style=None): out.append((text, style))
+    def bar(done, total, n): k = max(0, min(n, int(n * done / total))) if total else 0; return "[" + "#" * k + "-" * (n - k) + "]"
+    add(f"floponce  READ-ONLY  spends nothing   db {v['db']}   {v['live_label']}   {v['model']}{'   DRY RUN' if v['dry'] else ''}   {v['clock']}", "rev")
+    add(v["money_line"]); add(v["cap_line"]); add(v["fee_line"])
+    if v["progress"]: d, t, label = v["progress"]; add(f"{bar(d, t, max(10, min(44, width - len(label) - 5)))}  {label}")
+    add(); n = v["now"]; add(n["head"], {"stale": "red", "live": "cyan", "done": "bold"}.get(n["style"]))
+    if n["bar"]: add(f"     {bar(n['bar'][0], n['bar'][1], 24)}  {n['bar'][2]} (the CLI's time limit)")
+    if n["sub"]: add("     " + n["sub"])
+    if v["loud"]: add(v["loud"], "red")
+    add()
+    w = max([4] + [len(r["line"]) for r in v["rows"]]); w = min(w, 18)
+    fmt = lambda c: f" {c[0][:w]:<{w}}  {c[1]:<8}  {c[2]:>5}  {c[3]:<8}  {c[4]:>8}  {c[5]:>5}  {c[6]:>6}  {c[7]}"
+    add(fmt(("line", "state", "try", "miner", "max FLOP", "took", "tokens", "note")), "bold")
+    for r in v["rows"]:
+        add(fmt((r["line"], r["state"], r["try_"], r["miner"], r["max"], r["took"], r["tokens"], r["note"])),
+            {"HELD": "red", "running": "cyan", "skipped": "dim", "refused": "dim", "queued": "dim", "not run": "dim"}.get(r["state"]))
+    if v["more"]: add(f" ... {v['more']} more lines", "dim")
+    add(); add("recent miners, one session at a time (not parallel lanes)", "bold"); add(" " + ("   ".join(v["miners"]) or "-"))
+    add(); add("log (from the ledger)", "bold")
+    for c, l, t in v["log"]: add(f" {c}  {l}  {t}")
+    if v["footer"]: add(); add(v["footer"], "dim")
+    sgr = {"bold": "1", "dim": "2", "rev": "7", "red": "1;31", "cyan": "36"}; W = max(20, width - 1)
+    return [f"\x1b[{sgr[s]}m{t[:W].rstrip()}\x1b[0m" if color and s else t[:W].rstrip() for t, s in out]
+
+def fit(height): return max(3, height - 27)                # table rows that fit under the other blocks
+
+class Region:
+    """A block redrawn in place at the bottom of the terminal about once a second (stdlib; like Rich's Live). While it
+    is up, whole lines printed to stdout appear above it, so `run --live` keeps its normal log lines."""
+    def __init__(self, frame, interval=1.0):
+        self.frame, self.interval, self.out = frame, interval, sys.stdout
+        self.n, self.buf, self.last, self.lock, self.done = 0, "", [], threading.RLock(), threading.Event()
+    def __enter__(self):
+        self.out.write("\x1b[?25l"); sys.stdout = self; self.draw()
+        self.t = threading.Thread(target=self._loop, daemon=True); self.t.start(); return self
+    def __exit__(self, *exc):
+        self.done.set(); self.t.join(10)
+        with self.lock:
+            if self.buf: self.write("\n")
+            sys.stdout = self.out
+        self.draw(); self.out.write("\x1b[?25h"); self.out.flush()
+    def _loop(self):
+        try:
+            while not self.done.wait(self.interval): self.draw()
+        except Exception:                                  # the terminal went away: stop drawing, the run goes on
+            pass
+    def _paint(self, lines):
+        if self.n: self.out.write(f"\r\x1b[{self.n}A\x1b[J")
+        self.out.write("".join(l + "\n" for l in lines)); self.out.flush(); self.n, self.last = len(lines), lines
+    def draw(self):
+        try: lines = self.frame()
+        except Exception as e: lines = [f"floponce view: {type(e).__name__}: {scrub(e)}"[:76]]
+        with self.lock: self._paint(lines)
+    def write(self, s):                                    # sys.stdout while the region is up
+        with self.lock:
+            self.buf += s
+            if "\n" in self.buf:
+                head, _, self.buf = self.buf.rpartition("\n")
+                if self.n: self.out.write(f"\r\x1b[{self.n}A\x1b[J"); self.n = 0
+                self.out.write(head + "\n"); self._paint(self.last)
+        return len(s)
+    def flush(self): self.out.flush()
+    def __getattr__(self, k): return getattr(self.out, k)
+
+class SafeOut:
+    """stdout during `run --live`. log() runs between the COMMIT of an open and the CLI, so a view that raises there would
+    hold a line that was never sent: if the view's writer fails once, every later write goes straight to the terminal."""
+    def __init__(self, view, real): self.view, self.real, self.failed = view, real, False
+    def _do(self, name, *a):
+        if not self.failed:
+            try: return getattr(self.view, name)(*a)
+            except Exception: self.failed = True
+        return getattr(self.real, name)(*a)
+    def write(self, s): return self._do("write", s)
+    def flush(self): return self._do("flush")
+    def __getattr__(self, k): return getattr(self.real, k)
+
+class Keys:
+    """Single keypresses from a terminal stdin (cbreak: no echo, Ctrl-C still works); without one, just a sleep."""
+    def __enter__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
+        if self.fd is not None:
+            import termios, tty; self.old = termios.tcgetattr(self.fd); tty.setcbreak(self.fd)
+        return self
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            import termios; termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+    def get(self, timeout):
+        if self.fd is None: time.sleep(timeout); return None
+        import select
+        if not select.select([self.fd], [], [], timeout)[0]: return None
+        k = os.read(self.fd, 1)
+        if not k: self.fd = None                           # stdin closed
+        return k.decode(errors="ignore")
+
+def terminal_ok(): return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+def color_ok(): return terminal_ok() and "NO_COLOR" not in os.environ
+
+def rich_ui():
+    """The optional Rich renderer (floponce_ui.py next to this file, and `pip install rich`), or None."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import floponce_ui; return floponce_ui
+    except Exception:
+        return None
+    finally:
+        sys.path.pop(0)
+
+def live_view(path, plain_only, mode):
+    """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
+    ui = None if plain_only else rich_ui()
+    if ui: return ui.live(lambda w, h: view(snapshot(path), fit(h), mode), mode)
+    def frame():
+        w, h = shutil.get_terminal_size((100, 40))
+        return plain(view(snapshot(path), fit(h), mode), w, color_ok())[:max(1, h - 1)]
+    return Region(frame)
+
+def cmd_watch(a):
+    if not os.path.isfile(a.db): sys.exit(f"no ledger at {a.db}: start a run first, or pass --db")
+    try: snap = snapshot(a.db)
+    except sqlite3.Error as e: sys.exit(f"cannot read {a.db}: {e}")
+    if a.once or not terminal_ok():                        # pipes, cron, CI, TERM=dumb: one snapshot, no cursor movement
+        print("\n".join(plain(view(snap, 40, "once"), shutil.get_terminal_size((160, 40))[0]))); return
+    try:
+        with Keys() as keys, live_view(a.db, a.plain, "watch"):
+            while keys.get(1.0) not in ("q", "Q", "\x03"): pass          # \x03: Ctrl-C read as a key
+    except KeyboardInterrupt:
+        pass
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default="floponce.db"); sp = ap.add_subparsers(dest="cmd", required=True)
@@ -362,15 +679,25 @@ def main():
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--live", action="store_true", help="in a terminal, keep the read-only live view under the log lines")
+    r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")
     sp.add_parser("status")
+    w = sp.add_parser("watch", help="read-only live view of a ledger; no network, spends nothing")
+    w.add_argument("--db", default=argparse.SUPPRESS, help="ledger to watch (default floponce.db)")
+    w.add_argument("--plain", action="store_true", help="the built-in view even if Rich is installed")
+    w.add_argument("--once", action="store_true", help="print one snapshot and exit (also the default without a terminal)")
     s = sp.add_parser("resolve"); s.add_argument("line"); g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--settled", action="store_true"); g.add_argument("--retry", action="store_true"); s.add_argument("--registry")
     for name in ("render", "export"):
         x = sp.add_parser(name); x.add_argument("--out", required=True); x.add_argument("--jobs")
         x.add_argument("--ratio", type=float, default=4.0); x.add_argument("--min-chars", type=int, default=300)
         x.add_argument("--title", default="floponce results")
-    a = ap.parse_args()
-    {"run": cmd_run, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export}[a.cmd](a)
+    argv = sys.argv[1:]                                    # bare `floponce [--db X]`: the view, only in a terminal on an existing ledger
+    if not argv or (len(argv) == 2 and argv[0] == "--db") or (len(argv) == 1 and argv[0].startswith("--db=")):
+        path = argv[1] if len(argv) == 2 else argv[0][5:] if argv else "floponce.db"
+        if sys.stdout.isatty() and os.path.isfile(path): return cmd_watch(argparse.Namespace(db=path, plain=False, once=False))
+    a = ap.parse_args()                                    # otherwise: usage on stderr, exit 2, no file created
+    {"run": cmd_run, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
 
 if __name__ == "__main__":
     main()

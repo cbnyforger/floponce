@@ -1,11 +1,37 @@
 """Offline tests: a fake CLI and a fake indexer, no wallet, no network. Run: python3 -m unittest discover tests"""
-import http.server, json, os, re, sqlite3, subprocess, sys, tempfile, threading, unittest
+import hashlib, http.server, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.environ.get("FLOPONCE_TOOL") or os.path.join(HERE, "..", "floponce.py")
 GOLDEN = os.path.join(HERE, "golden_run.txt")    # what floponce 0.1 printed for the scenarios in test_run_output_unchanged
 OFFERS = {"offers": [{"offer": {"miner": f"5Miner{i}", "minEscrow": str(10 ** 18), "maxDuration": 3600}, "model_slug": "qwen/qwen3-14b",
                       "endpoint": f"https://m{i}.example"} for i in range(5)]}
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("floponce", TOOL); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+try: import rich; HAVE_RICH = True
+except ImportError: HAVE_RICH = False
+
+def on_pty(cmd, keys=b"", delay=1.5, cwd=None, env=None, timeout=30, when=None):
+    """Run cmd with stdin/stdout/stderr on a 100x40 pseudo-terminal; type `keys` after `delay` s, or once when() is true.
+    -> (returncode, output)."""
+    import fcntl, pty, select, struct, termios
+    m, sl = pty.openpty(); fcntl.ioctl(sl, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+    def ctty(): os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0)      # the pty becomes the controlling terminal: Ctrl-C is SIGINT
+    p = subprocess.Popen(cmd, stdin=sl, stdout=sl, stderr=sl, cwd=cwd, env=dict(env or os.environ, TERM="xterm"), close_fds=True,
+                         preexec_fn=ctty); os.close(sl)
+    out, t0, sent = b"", time.time(), not keys
+    while time.time() - t0 < timeout:
+        if not sent and (when() if when else time.time() - t0 > delay): os.write(m, keys); sent = True
+        if select.select([m], [], [], 0.1)[0]:
+            try: d = os.read(m, 65536)
+            except OSError: d = b""
+            out += d
+            if d: continue
+        if p.poll() is not None: break
+    else:
+        p.kill()
+    os.close(m); return p.wait(), re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.decode(errors="replace"))    # without SGR/cursor codes
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -139,6 +165,12 @@ class T(unittest.TestCase):
     def test_dry_run_writes_status_but_no_attempt(self):
         self.run_tool("ok", "--dry-run"); self.assertEqual(self.states(), [])
         s = self.status_row(); self.assertEqual((s["phase"], s["dry_run"]), ("stopped", 1)); self.assertIn("dry run: would open", s["note"])
+    def test_refused_run_does_not_migrate(self):
+        import fcntl
+        c = sqlite3.connect(self.db); c.execute("CREATE TABLE attempts(id INTEGER PRIMARY KEY, line TEXT, ts INTEGER, miner TEXT, state TEXT)"); c.close()
+        f = open(self.db + ".lock", "w"); fcntl.flock(f, fcntl.LOCK_EX); out = self.run_tool(); f.close()
+        self.assertIn("another floponce run", out.stderr)
+        self.assertEqual([r[0] for r in sqlite3.connect(self.db).execute("SELECT name FROM sqlite_master WHERE type='table'")], ["attempts"])
     def test_refused_run_leaves_status_alone(self):
         import fcntl
         self.run_tool("ok", "--cap", "0"); before = self.status_row(); f = open(self.db + ".lock", "w"); fcntl.flock(f, fcntl.LOCK_EX)
@@ -163,6 +195,84 @@ class T(unittest.TestCase):
         p = self.start_sleeping_run(); p.kill(); p.communicate(timeout=20)
         self.assertEqual(self.status_row()["phase"], "in_session"); self.assertEqual(self.states(), [("l0", "opening")])
 
+    # ---------- watch, run --live, bare command ----------
+    def tool(self, *args, cwd=None):
+        return subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True, cwd=cwd)
+    def mixed_ledger(self):
+        """3 settled, 1 held (interrupted), 1 skipped by a guard."""
+        with open(self.jobs, "a") as f: f.write(json.dumps({"id": "big", "prompt": "x" * 40000, "max_tokens": 200}) + "\n")
+        self.run_tool("ok", "--password-env", "FAKE_PW")
+        c = sqlite3.connect(self.db); c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, state) VALUES('l9', 1, '5MinerHeldFixture', 'qwen/qwen3-14b', 1.0, 'opening')")
+        c.commit(); c.close()
+    def ledger_bytes(self): return hashlib.sha256(Path(self.db).read_bytes()).hexdigest()
+    def test_watch_without_a_terminal_prints_one_snapshot(self):
+        self.mixed_ledger(); before = self.ledger_bytes()
+        p = self.tool("watch", "--db", self.db); out = p.stdout
+        self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY  spends nothing"), 1)
+        for label in ("DONE  end of the job file", "settled max 3.0 FLOP (offer minimum, not a receipt)", "cap 4/20 opened (failed and held count)",
+                      "recent miners, one session at a time (not parallel lanes)", "log (from the ledger)", "reply accepted (stop)",
+                      "HELD: l9: a new run skips these lines until you resolve them", "skipped", "5MinerHe"):
+            self.assertIn(label, out)
+        for secret in ("k.json", "FAKE_PW", self.d, "5MinerHeldFixture", "\x1b["): self.assertNotIn(secret, out)
+        self.assertEqual(self.ledger_bytes(), before); self.assertFalse(os.path.exists(self.db + ".lock") and os.path.getsize(self.db + ".lock"))
+    def test_watch_opens_nothing_it_should_not(self):
+        p = self.tool("watch", "--db", os.path.join(self.d, "none.db"))
+        self.assertNotEqual(p.returncode, 0); self.assertIn("no ledger at", p.stderr); self.assertEqual(os.listdir(self.d), ["fakecli", "jobs.jsonl"])
+        self.one_line(); self.run_tool("ok"); os.remove(self.db + ".lock")
+        self.tool("watch", "--db", self.db); self.tool("--db", self.db, "watch", "--once")
+        self.assertFalse(os.path.exists(self.db + ".lock"))           # never touches the run lock
+    def test_watch_reads_an_old_ledger_without_migrating_it(self):
+        c = sqlite3.connect(self.db); c.execute("""CREATE TABLE attempts(id INTEGER PRIMARY KEY, line TEXT, ts INTEGER, miner TEXT, model TEXT,
+                 escrow REAL, indexer TEXT, state TEXT, channel TEXT, settle_tx TEXT, reply TEXT, detail TEXT, prompt_chars INTEGER)""")
+        c.execute("INSERT INTO attempts(line, ts, miner, model, state, escrow) VALUES('old', 1, '5MinerOld0', 'qwen/qwen3-14b', 'settled', 1.0)"); c.commit(); c.close()
+        before = self.ledger_bytes(); p = self.tool("watch", "--db", self.db)
+        self.assertEqual(p.returncode, 0); self.assertIn("no run status in this ledger", p.stdout); self.assertIn("settled (no reply verdict recorded)", p.stdout)
+        self.assertEqual(self.ledger_bytes(), before)
+        cols = {r[1] for r in sqlite3.connect(self.db).execute("PRAGMA table_info(attempts)")}; self.assertNotIn("end_ts", cols)
+    def test_stale_run_is_the_loudest_line(self):
+        p = self.start_sleeping_run(); p.kill(); p.communicate(timeout=20)
+        out = self.tool("watch", "--db", self.db).stdout
+        self.assertIn("STALE  the run (pid", out); self.assertIn("HELD: l0: a new run skips these lines until you resolve them", out)
+    def test_watch_shows_a_live_session(self):
+        p = self.start_sleeping_run()
+        try: out = self.tool("watch", "--db", self.db).stdout
+        finally: p.kill(); p.communicate(timeout=20)
+        self.assertIn("LIVE (pid ok)", out); self.assertIn("IN SESSION", out); self.assertIn("No progress until the CLI exits", out)
+        self.assertIn("in flight, not settled", out); self.assertRegex(out, r"running\s+1/3\s+5Miner\d")
+    def test_bare_command(self):
+        p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
+        self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
+        rc, out = on_pty([sys.executable, TOOL], cwd=self.d)          # a terminal but no ledger: the same
+        self.assertEqual(rc, 2); self.assertIn("usage:", out); self.assertNotIn("floponce.db", os.listdir(self.d))
+        self.one_line(); self.run_tool("ok"); os.rename(self.db, os.path.join(self.d, "floponce.db"))
+        rc, out = on_pty([sys.executable, TOOL], b"q", cwd=self.d)    # a terminal and a ledger: the read-only view, q quits
+        self.assertEqual(rc, 0); self.assertRegex(out, r"READ-ONLY\s+spends nothing"); self.assertIn("q quit", out)
+        rc, out = on_pty([sys.executable, TOOL, "--db", os.path.join(self.d, "floponce.db")], b"\x03")   # Ctrl-C quits too
+        self.assertEqual(rc, 0); self.assertIn("READ-ONLY", out)
+    def test_run_live_without_a_terminal_changes_nothing(self):
+        note = "floponce: --live needs a terminal; running without the live view\n"       # one line on stderr; stdout as before
+        self.assertEqual(self.transcript(extra=("--live",), drop=note), Path(GOLDEN).read_text())
+        self.assertEqual(self.run_tool("ok", "--live").stderr, note)
+    def live_run(self, mode, *extra, keys=b"", when=None):
+        return on_pty([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix,
+                       "--rpc", "http://127.0.0.1:9", "--gap", "0", "--live", *extra], keys, env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log), when=when)
+    def in_session(self):
+        try: return self.status_row()["phase"] == "in_session"
+        except (sqlite3.Error, TypeError): return False
+    def test_run_live_in_a_terminal(self):
+        for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
+            self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+            rc, out = self.live_run("ok", *extra)
+            self.assertEqual(rc, 0); self.assertIn("l0: settled settled", out); self.assertRegex(out, r"READ-ONLY\s+spends nothing")
+            self.assertRegex(out, r"DONE\s+end of the job file"); self.assertIn("Ctrl-C stops the run", out)
+            self.assertNotIn("k.json", out.split("l0 ->")[-1]); self.assertEqual(self.states(), [("l0", "settled")])
+    def test_run_live_ctrl_c_holds_the_line(self):
+        for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
+            self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+            rc, out = self.live_run("sleep", *extra, keys=b"\x03", when=self.in_session)
+            self.assertNotEqual(rc, 0); self.assertIn("KeyboardInterrupt", out); self.assertRegex(out, r"DONE\s+interrupted \(Ctrl-C\); l0 is HELD until resolve")
+            self.assertEqual(self.states(), [("l0", "opening")]); self.assertEqual(self.status_row()["phase"], "stopped")
+
     # ---------- `run` prints exactly what floponce 0.1 printed (unattended jobs parse it) ----------
     def seeded_run(self, d, mode, jobs, *extra, tool=TOOL):
         """One `run` with random seeded, so the miner picks match between versions."""
@@ -171,7 +281,7 @@ class T(unittest.TestCase):
         return subprocess.run([sys.executable, "-c", code, tool, "--db", os.path.join(d, "l.db"), "run", jobs, "--keystore", "k.json",
                                "--password-env", "FAKE_PW", "--cli", self.cli, "--indexer", self.ix, "--rpc", "http://127.0.0.1:9",
                                "--gap", "0", "--wait", "0", "--max-waits", "0", *extra], env=env, capture_output=True, text=True)
-    def transcript(self, tool=TOOL, extra=()):
+    def transcript(self, tool=TOOL, extra=(), drop=""):
         def jobs(d, lines):
             p = os.path.join(d, "jobs.jsonl"); Path(p).write_text("".join(json.dumps(x) + "\n" for x in lines)); return p
         three = [{"id": f"l{i}", "prompt": "Summarise: " + "text " * 100} for i in range(3)]
@@ -204,7 +314,8 @@ class T(unittest.TestCase):
                 args = [os.path.join(d, "reg.db") if x == "REG" else x for x in args]
                 p = self.seeded_run(d, mode, jf, *args, *extra, tool=tool)
                 if held: held.close()
-                out += [f"## {name}: {mode} {' '.join(args)}", f"rc {p.returncode}", "-- stdout", p.stdout.rstrip("\n"), "-- stderr", p.stderr.rstrip("\n")]
+                err = p.stderr.replace(drop, "", 1) if drop else p.stderr
+                out += [f"## {name}: {mode} {' '.join(args)}", f"rc {p.returncode}", "-- stdout", p.stdout.rstrip("\n"), "-- stderr", err.rstrip("\n")]
         t = "\n".join(out) + "\n"
         t = re.sub(r"(?m)^\d\d:\d\d:\d\d ", "HH:MM:SS ", t).replace(self.d, "<D>")
         t = re.sub(r"127\.0\.0\.1:(?!9\b)\d+", "127.0.0.1:PORT", t); return re.sub(r"\[Errno \d+\]", "[Errno N]", t)
@@ -212,6 +323,64 @@ class T(unittest.TestCase):
         got = self.transcript()
         if os.environ.get("FLOPONCE_WRITE_GOLDEN"): Path(GOLDEN).write_text(got)
         self.assertEqual(got, Path(GOLDEN).read_text())
+
+class V(unittest.TestCase):
+    """The view model and helpers, in process."""
+    @classmethod
+    def setUpClass(cls): cls.f = load_tool()
+    def snap(self, attempts=(), status=None, live="DONE"):
+        base = dict(id=0, line="x", ts=100, miner="5MinerAbcdefgh", model="qwen/qwen3-14b", escrow=1.0, state="settled", detail="settled",
+                    end_ts=160, completion_tokens=500, finish_reason="stop", cooperative=1, verified_turns=1, planned_gn=9, reply_note=None)
+        return dict(db="l.db", now=200, attempts=[dict(base, id=i, **a) for i, a in enumerate(attempts)], status=status, live=live)
+    def test_scrub(self):
+        s = self.f.scrub("open '/Users/someone/wallet.json' failed; env FLOP_PW unset; see https://x.example/a/b; k.json\x1b[2J")
+        for bad in ("/Users", "someone", "FLOP_PW", "k.json", "\x1b"): self.assertNotIn(bad, s)
+        self.assertIn("https://x.example/a/b", s)
+        self.assertEqual(self.f.scrub("keystore password environment variable is unset: my_pw"), "keystore password environment variable is unset: <env>")
+        for p in ("./wallet.json", "../keys/k.json", "keys/wallet.json", "~/k"): self.assertEqual(self.f.scrub(f"open '{p}'"), "open '<path>'")
+        for keep in ("SESSION_FAILED: direct session open refused: chain fee multiplier 84.5", "--password-env is required with --keystore"):
+            self.assertEqual(self.f.scrub(keep), keep)
+    def test_safe_out_never_raises_for_the_view(self):
+        class Broken:
+            def write(self, s): raise OSError("view gone")
+            def flush(self): raise OSError("view gone")
+        real = io.StringIO(); o = self.f.SafeOut(Broken(), real); o.write("12:00:00 l0 -> 5Miner0 qwen escrow 1 FLOP\n"); o.flush(); o.write("next\n")
+        self.assertEqual(real.getvalue(), "12:00:00 l0 -> 5Miner0 qwen escrow 1 FLOP\nnext\n")
+    def test_liveness(self):
+        L = self.f.liveness; me = os.getpid(); t = int(time.time())
+        self.assertIsNone(L(None)); self.assertEqual(L(dict(phase="stopped", pid=me, started_ts=t)), "DONE")
+        self.assertEqual(L(dict(phase="in_session", pid=0, started_ts=t)), "STALE"); self.assertEqual(L(dict(phase="in_session", pid=-1, started_ts=t)), "STALE")
+        self.assertEqual(L(dict(phase="in_session", pid=me, started_ts=t)), "LIVE")
+        self.assertEqual(L(dict(phase="in_session", pid=me, started_ts=t - 3600)), "STALE")    # this pid started after that run: recycled
+        dead = subprocess.Popen(["true"]); dead.wait(); self.assertEqual(L(dict(phase="in_session", pid=dead.pid, started_ts=t)), "STALE")
+    def test_view_words_and_labels(self):
+        st = dict(phase="stopped", stop_reason="cap of 2 opened sessions reached", cap=2, tries=3, model="qwen/qwen3-14b", fee=1.25, max_fee=50,
+                  pool=4, duration=1200, updated_ts=190, lines=json.dumps([{"id": "a", "guard": None}, {"id": "b", "guard": None},
+                                                                        {"id": "c", "guard": "too big"}, {"id": "d", "guard": None}]))
+        v = self.f.view(self.snap([dict(line="a"), dict(line="b", state="failed", detail="boom", end_ts=120),
+                                   dict(line="b", state="settled", reply_note="reply too short (10 chars)", ts=130, end_ts=150)], st))
+        rows = {r["line"]: r for r in v["rows"]}
+        self.assertEqual([rows[k]["state"] for k in "abcd"], ["settled", "settled", "skipped", "not run"])
+        v2 = self.f.view(self.snap([dict(line="d", state="noffer", detail="no live signed offer")], st))
+        self.assertEqual({r["line"]: r["state"] for r in v2["rows"]}["d"], "refused"); self.assertIn("1 refused", v2["fee_line"])
+        self.assertEqual(rows["b"]["note"], "reply NOT accepted: reply too short (10 chars); 1 earlier try failed"); self.assertEqual(rows["b"]["try_"], "2/3")
+        self.assertEqual(rows["a"]["miner"], "5MinerAb"); self.assertEqual(rows["a"]["took"], "1:00")
+        self.assertEqual(v["money_line"], "settled max 2.0 FLOP (offer minimum, not a receipt)")
+        self.assertTrue(v["cap_line"].startswith("cap 3/2 opened (failed and held count)"))
+        self.assertIn("fee 1.2x (waits >50x)", v["fee_line"]); self.assertEqual(v["now"]["head"][:6], "DONE  ")
+        text = "\n".join(self.f.plain(v, 100))
+        self.assertIn("recent miners, one session at a time (not parallel lanes)", text); self.assertNotIn("5MinerAbc", text)
+    @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
+    def test_rich_renderer(self):
+        from rich.console import Console
+        sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
+        st = dict(phase="in_session", pid=os.getpid(), started_ts=int(time.time()), line="a", miner="5MinerAb", escrow=1.0, cap=20, tries=3,
+                  duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": "a", "guard": None}, {"id": "[bold]b", "guard": None}]))
+        v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), 10, "watch")
+        c = Console(file=io.StringIO(), width=100, color_system=None); c.print(floponce_ui.render(v)); out = c.file.getvalue()
+        for label in ("READ-ONLY", "spends nothing", "LIVE (pid ok)", "IN SESSION", "No progress until the CLI exits", "in flight, not settled",
+                      "(offer minimum, not a receipt)", "recent miners, one session at a time", "[bold]b", "q quit"):
+            self.assertIn(label, out)
 
 if __name__ == "__main__":
     unittest.main()
