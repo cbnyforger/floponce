@@ -101,7 +101,8 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
   cap; refused ones don't.
 - **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
 - **Some lines need your decision.** If a session opened but didn't report a settle, its line is **held**, so it can't be
-  paid twice. Look up the channel, then tell floponce what happened:
+  paid twice. Look up the channel (`floponce.py status` prints its page, if the run learned it), then tell floponce what
+  happened:
 
   ```
   python3 floponce.py resolve issue-3744 --settled   # it was paid: the line is done
@@ -121,8 +122,9 @@ reads the ledger and never spends.
 This is a paid run during a session, with made-up data; `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
-[Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies, channels or wallet
-details, so a screenshot is safe to share.
+[Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies or wallet details, and no
+channel ids, so a screenshot is safe to share. The ids are inside its links to the block explorer, so a copy of the
+terminal's raw output can carry them.
 
 ## More
 

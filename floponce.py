@@ -23,6 +23,8 @@ GN_PER_TOKEN = {"qwen3-32b": 66, "qwen3-30b-a3b": 6, "qwen3-coder-30b-a3b": 6, "
                 "qwen3-8b": 17, "qwen2.5-7b": 16, "qwen2.5-coder-7b": 16, "qwen3-4b": 8, "qwen3-1.7b": 4}
 UA = "floponce/0.1 (+https://github.com/cbnyforger/floponce)"
 DEFAULT_RPC = "https://testnet.flop.network"
+EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
+LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
 
 def fee_multiplier(rpc):
@@ -154,6 +156,41 @@ def stop_group(p, grace=10):
         while send(0) and time.monotonic() < end: time.sleep(.1)
     finally: send(signal.SIGKILL)
 
+# The CLI names the channel only when it exits. Until then the run asks the public explorer, for the link in the live view and for a
+# line that ends up held. The id is only a label: what is paid, held or tried again never depends on it, only on what the CLI says.
+def channel_url(ch):
+    """The session's page on the explorer; None for anything that isn't a channel id."""
+    return f"{EXPLORER}/channels/{ch}" if isinstance(ch, str) and re.fullmatch(r"0x[0-9a-f]{64}", ch) else None
+def own_address(keystore):
+    """The wallet's public address, which a keystore file has in plain text, or None."""
+    try:
+        with open(keystore) as f: me = json.load(f)["address"]
+        return me if isinstance(me, str) and me else None
+    except Exception: return None
+def find_channel(path, aid, miner, me, since, over):
+    """Ask which channels this miner has, pick the newest that this wallet opened after `since`, and save its id with attempt `aid`.
+    The request names only the miner; the wallet's address is compared here."""
+    t0 = time.monotonic()
+    for at in LOOK_AT:
+        if over.wait(max(0, t0 + at - time.monotonic())): return
+        try:
+            req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?limit=100&miner={urllib.parse.quote(miner, safe='')}", headers={"User-Agent": UA.split()[0]})
+            with urllib.request.urlopen(req, timeout=10) as r: rows = json.loads(r.read(4_000_000))["data"]
+            mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == me and x.get("miner") == miner and channel_url(x.get("channelId"))
+                    and isinstance(x.get("openedAt"), (int, float)) and x["openedAt"] >= since * 1000]
+            if not mine or over.is_set(): continue
+            c = sqlite3.connect(path, isolation_level=None, timeout=5)
+            try: c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (max(mine)[1], aid)); return
+            finally: c.close()
+        except Exception: pass                             # no link then; the next question may work
+def look_up(path, aid, miner, me):
+    """Start find_channel() beside a session. -> the event that ends it. Nothing here stops or delays the session."""
+    over = threading.Event()
+    if me:
+        try: threading.Thread(target=find_channel, args=(path, aid, miner, me, now(), over), daemon=True).start()
+        except Exception: pass
+    return over
+
 def run_session(a, o, prompt, max_tokens):
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
           ["--network", "testnet", "--keystore", a.keystore] + (["--password-env", a.password_env] if a.password_env else []) + \
@@ -283,6 +320,7 @@ def cmd_run(a):
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
     misses = nmiss = 0
     reg = registry(a.registry) if a.registry else None
+    me = None if a.no_explorer or a.dry_run else own_address(a.keystore)
     status_begin(c, a, verdicts)
     st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
     def stop(msg): log(msg, in_view=True); st["stop"] = msg
@@ -360,13 +398,17 @@ def cmd_run(a):
                 log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"],
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
-                r = run_session(a, o, j["prompt"], mt); end = now(); why = None
+                over = look_up(a.db, aid, o["miner"], me)
+                try: r = run_session(a, o, j["prompt"], mt)
+                finally: over.set()
+                end = now(); why = None
                 if r["state"] == "settled":                        # checked before the UPDATE so the verdict is stored with it
                     try: why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
                     except Exception as e: why = f"reply check failed ({type(e).__name__})"
-                c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=?, end_ts=?, completion_tokens=?, "
-                          "finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
-                          (r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
+                # the CLI's channel, else the one the explorer named; none if nothing was opened
+                c.execute("UPDATE attempts SET state=?, channel=CASE ? WHEN 'noffer' THEN NULL ELSE COALESCE(?, channel) END, settle_tx=?, reply=?, "
+                          "detail=?, end_ts=?, completion_tokens=?, finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
+                          (r["state"], r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
                            r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
@@ -401,7 +443,8 @@ def cmd_status(a):
     n = c.execute("SELECT count(DISTINCT miner) FROM attempts WHERE state != 'noffer'").fetchone()[0]
     print(f"distinct miners {n}")
     for lid, ch, d in c.execute("SELECT line, channel, detail FROM attempts WHERE state IN ('unknown','opening')"):
-        print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Check it (`flop channel ...`), then `resolve {lid} --settled|--retry`")
+        url = channel_url(ch)
+        print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Check it (`flop channel ...`{f' or {url}' if url else ''}), then `resolve {lid} --settled|--retry`")
 
 def cmd_resolve(a):
     c = db(a.db); n = c.execute("UPDATE attempts SET state=? WHERE line=? AND state IN ('unknown','opening')",
@@ -440,7 +483,8 @@ def cmd_export(a):
 # ---------- watch: a read-only view of a ledger ----------
 # The viewer opens the ledger read-only and never calls db() (no CREATE, ALTER or journal change). It never touches
 # <db>.lock: a probe at the moment a run starts would make that run exit. It makes no network call. It shows miners as
-# 8-character prefixes and never a reply, channel, keystore path, password variable or command line. (SQLite itself may
+# 8-character prefixes and never a reply, keystore path, password variable or command line. A channel id is not on the
+# screen either, but it is in the link to the explorer, so in a copy of the terminal's raw output too. (SQLite itself may
 # create the empty -wal/-shm side files of a WAL ledger for a read-only reader; the ledger file is never written.)
 # Best effort, since the viewer never knows the keystore path or the variable name: paths (/x, ~/x, ./x, ../x), file names
 # like wallet.json, the name after "environment variable ...:" (the CLI says "keystore password environment variable
@@ -479,7 +523,7 @@ def liveness(rs):
     if t is None: return "LIVE?"
     return "LIVE" if t <= (rs.get("started_ts") or 0) + 5 else "STALE"     # started after the run did: a recycled pid
 
-ATT_COLS = ("id", "line", "ts", "miner", "model", "escrow", "state", "detail") + tuple(k for k, _ in NEW_COLS)
+ATT_COLS = ("id", "line", "ts", "miner", "model", "escrow", "state", "channel", "detail") + tuple(k for k, _ in NEW_COLS)
 def snapshot(path):
     """What the view needs, from the ledger opened read-only (an older ledger reads as NULL for the 0.2 columns)."""
     c = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True)
@@ -515,12 +559,12 @@ def view(s, mode="watch", keys=None):
     for i, lid in enumerate(order):
         xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]
         r = dict(line=scrub(lid), state="not run", try_=f"{len(real)}/{tries}" if tries else str(len(real)),
-                 miner="–", max="–", took="–", tokens="–", note="", ts=xs[-1]["ts"] if xs else 0, i=i)
+                 miner="–", max="–", took="–", tokens="–", note="", ts=xs[-1]["ts"] if xs else 0, i=i, link=None)
         def use(x, took_to=None):
             end = x["end_ts"] or took_to
             r.update(miner=scrub(x["miner"] or "–")[:8], max=f"{x['escrow']:.1f}" if x["escrow"] is not None else "–",
                      took=mmss(end - x["ts"]) if end and x["ts"] else "–",
-                     tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "–")
+                     tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "–", link=channel_url(x.get("channel")))
         if "settled" in st:
             x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
             if x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
@@ -536,10 +580,10 @@ def view(s, mode="watch", keys=None):
             r.update(state="skipped", try_="–", note=scrub(guards[lid]))
         else:
             if real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and len(real) >= tries else "") + scrub(real[-1]["detail"]))
-            elif xs: use(xs[-1]); r.update(state="refused", miner="–", max="–", took="–",
+            elif xs: use(xs[-1]); r.update(state="refused", miner="–", max="–", took="–", link=None,
                                            note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
             if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
-                r["state"] = "waiting" if phase.startswith("waiting") else "next"
+                r["state"] = "waiting" if phase.startswith("waiting") else "next"; r["link"] = None     # the link is the failed try's
         out.append(r)
     rank = {"in session": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "not run": 5}
     shown = sorted(out, key=lambda r: (rank.get(r["state"], 3), -r["ts"] if rank.get(r["state"], 3) == 3 else r["i"]))
@@ -610,6 +654,9 @@ def time_tiles(used, limit, n):
     """n tiles, a space apart: the time used, the current one, the time left. At or past the limit every tile is used."""
     k = n * used // limit; states = ["used"] * n if k >= n else ["used"] * k + ["current"] + ["left"] * (n - k - 1)
     return [(g + (" " if i < n - 1 else ""), st or "white") for i, (g, st) in enumerate(map(mark, states))]
+class Link(str):
+    """Text that opens `url` where the renderer makes a link of it, and plain text for everything else."""
+    def __new__(cls, text, url): t = super().__new__(cls, text); t.url = url; return t
 def size(ps): return sum(len(t) for t, _ in ps)
 # The clock at the top and in a wait. The default character is in the usual fonts or their fallbacks and one column wide;
 # FLOPONCE_ICONS=nerd takes the designer's shape from a Nerd Font, and FLOPONCE_ICONS=none leaves it out.
@@ -658,11 +705,12 @@ def doing(v):
 GIVES = ("second row above LOG", "wide spacing", "table spacing", "INFO", "a row per miner", "RECENT MINERS", "long LOG", "LOG", "last rule",
          "connector", "first rule", "facts", "counts", "STATUS rule", "spacing", "labels", "figures")
 LINES_KEPT = (8,) * 6 + (6, 6, 5, 5, 4, 4, 4) + (3,) * 5
-def screen(v, width, height=None, art=True):
+def screen(v, width, height=None, art=True, links=False):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. The table has the lines in the
     order of the job file. The one in session, or the one that waits, is expanded: a tinted block (styles ending in @run or @wait) with a
     detail line. Between sessions the table keeps the height of that block, so the panels below it stay in place. A short terminal
-    goes without the things in GIVES; that line and its detail, what is HELD and what the run does now always stay."""
+    goes without the things in GIVES; that line and its detail, what is HELD and what the run does now always stay.
+    links: the terminal opens links, so the session's page on the explorer is in the detail line and behind the state of a line."""
     W = max(40, min(width, 132)); pad = 2 if W >= 80 else 1; room = W - 2 - 2 * pad; none = [("–", "grey")]
     rows = sorted(v["rows"], key=lambda r: r["i"]); total = len(rows); title = doing(v); alive = title not in ("DONE", "STALE", "NO RUN STATUS")
     hue, tint = ("amber", "@wait") if title == "WAITING" else (BORDER, "@run"); dry = v["badge"][0].startswith("DRY RUN")
@@ -704,7 +752,8 @@ def screen(v, width, height=None, art=True):
             return ps
         r = rows[run]; t = session_time(v); opened = [("OPENED ", "grey"), (clock(r["ts"]), "b")]; cap = [("ESCROW CAP ", "grey")] + value(r["max"], "b")
         limit = [("LIMIT ", "grey"), (mmss(t[0]), "b"), (f" / {mmss(t[1])}", "grey")] if t else [("TOOK ", "grey"), (r["took"], "b")]      # no limit, none made up
-        for parts in ([opened, cap, limit], [opened, limit], [limit]):              # the row above has the escrow cap too, as MAX FLOP
+        explorer = [("EXPLORER ", "grey"), (Link("tx ↗", r["link"]), "link") if links and r["link"] else ("–   ", "grey")]        # as wide without a link
+        for parts in ([opened, cap, limit, explorer], [opened, limit, explorer], [opened, limit], [limit]):         # the row above has the escrow cap too, as MAX FLOP
             ps = joined(parts, ("   ", "")); n = (room - 4 - size(ps) - 13) // 2     # time used, not progress: the CLI reports nothing until it exits
             if t and n >= 5: return ps + [("   ", ""), ("TIME USED: ", "grey")] + time_tiles(*t, n)
             if not t and size(ps) <= room - 4: return ps
@@ -715,8 +764,8 @@ def screen(v, width, height=None, art=True):
     # The table: fixed columns, so they don't move with the states and notes; a narrow one gives its room to the notes.
     names = dict(line="LINE", state="STATE", try_="TRY", miner="MINER", max="MAX FLOP", took="TOOK", tokens="TOKENS")
     def row(r):
-        off = r["state"] in ("not run", "skipped")
-        return dict(line=[(r["line"], "grey" if off else "b")], state=[(mark(r["state"])[0] + " ", STATE[r["state"]].lower()), (shown(r["state"]), STATE[r["state"]])],
+        off = r["state"] in ("not run", "skipped"); word = Link(shown(r["state"]), r["link"]) if links and r["link"] else shown(r["state"])
+        return dict(line=[(r["line"], "grey" if off else "b")], state=[(mark(r["state"])[0] + " ", STATE[r["state"]].lower()), (word, STATE[r["state"]])],
                     try_=value(r["try_"]), miner=value(r["miner"]), max=value(r["max"], "b"), took=value(r["took"]), tokens=value(f"{int(r['tokens']):,}" if r["tokens"].isdigit() else r["tokens"]), note=[(r["note"] or "–", "grey")])
     lw = min(18 if W >= 80 else 10, max([4] + [len(r["line"]) for r in rows])); cells = [row(r) for r in rows]
     least = dict(line=lw, state=12, try_=max([3] + [len(r["try_"]) for r in rows]), miner=8, max=8, took=5, tokens=6)
@@ -810,7 +859,7 @@ def screen(v, width, height=None, art=True):
 ASCII = str.maketrans({"─": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~",
                        "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "├": "+", "┤": "+", "└": "+", "┘": "+", "●": "*"})
 SGR = {"b": "1", "white": "39", "grey": "2", "dot": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "red": "31", "RED": "1;31",
-       "tile": "2", "chip": "7", "badge": "30;42", "warn": "30;43"}
+       "tile": "2", "link": "1;4;36", "chip": "7", "badge": "30;42", "warn": "30;43"}
 def plain(v, width=100, height=None, color=False):
     """The same screen as ASCII lines; with color, SGR styles only repeat what the words already say."""
     out = []
@@ -944,6 +993,14 @@ class Keys:
 def terminal_ok(): return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 def color_ok(): return terminal_ok() and "NO_COLOR" not in os.environ
 
+def links_ok():
+    """Whether this terminal is known to open links (OSC 8). Not behind tmux or screen, which may drop them. FORCE_HYPERLINK=1 or 0 decides."""
+    e = lambda k: os.environ.get(k, "")
+    if e("FORCE_HYPERLINK"): return e("FORCE_HYPERLINK") != "0"
+    if e("TMUX") or e("STY") or e("TERM").startswith(("tmux", "screen")): return False
+    return (e("TERM_PROGRAM") in ("iTerm.app", "WezTerm", "vscode", "ghostty", "zed", "WarpTerminal") or e("TERM") in ("alacritty", "xterm-kitty", "xterm-ghostty")
+            or bool(e("WT_SESSION")) or e("VTE_VERSION").isdigit() and int(e("VTE_VERSION")) > 5000)      # VTE: GNOME Terminal and others
+
 def rich_ui():
     """The optional Rich renderer (floponce_ui.py next to this file, and `pip install rich`), or None."""
     try:
@@ -961,7 +1018,7 @@ def live_view(path, plain_only, mode, keys):
         try: s = snapshot(path); keys.seen = s["attempts"]; out = draw(view(s, mode, keys))
         except Exception: _drawn["ok"] = False; raise
         _drawn["ok"] = True; return out
-    if ui: shown = ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1)), mode); keys.draw = shown.refresh; return shown
+    if ui: shown = ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1, links=links_ok())), mode); keys.draw = shown.refresh; return shown
     def frame():
         w, h = shutil.get_terminal_size((100, 40))
         return drawn(lambda v: plain(v, w, h - 1, color_ok()))[:max(1, h - 1)]
@@ -1002,6 +1059,8 @@ def main():
                    "creates this file to ask the other program to finish; that program must watch for it, and remove it when it starts again")
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
+    r.add_argument("--no-explorer", action="store_true", help=f"don't ask {EXPLORER.split('//')[1]} for the channel of the session that runs (the live "
+                   "view's link to its page; the question names the miner, not your wallet)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     r.add_argument("--live", action="store_true", help="in a terminal, show the run in the read-only live view; only what it doesn't show is printed")
     r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")

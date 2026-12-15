@@ -96,6 +96,11 @@ prompts or replies. Pick keys that change when the work should be bought again (
 
 - Leave `--gap` and `--wait` at their defaults when you use the public indexers. Each attempt reads one page (500 offers)
   from each indexer.
+- During a session the run also asks the public block explorer (testnet.flopscan.io) for the miner's newest channels, up to
+  five times in the first five minutes, and picks the one your wallet opened. The request names the miner, not your wallet:
+  the run compares the answer with the public address in your keystore file. The id is only a label, for the link in the live
+  view and for a line that ends up held; it never decides whether a line counts as paid, held or failed. If the explorer
+  doesn't answer, nothing else changes. `--no-explorer` turns it off.
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
 - If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
   folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
@@ -149,10 +154,14 @@ What the labels mean:
 - **The table** has the lines in the order of the job file: what is finished, the line in session, then what is `queued`.
   When they don't all fit, it keeps the current line in sight and says how many are hidden above and below it.
 - **The expanded row**: the line in session has a second row, with the time the session was `OPENED`, its `ESCROW CAP`,
-  `LIMIT` and `TIME USED`. While the run waits for the wallet, for offers or for a lower fee, that row says what it waits
-  for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
+  `LIMIT`, `EXPLORER` and `TIME USED`. While the run waits for the wallet, for offers or for a lower fee, that row says what
+  it waits for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
 - **`LIMIT 2:12 / 30:00`**: the time used and the official CLI's time limit (`--duration` + 600 s). It is the limit for one
   session of one line, not for the run: it starts again for each line and each try.
+- **`EXPLORER tx ↗`**: a link to the session's page on the block explorer. It is `–` until the run knows the channel, and
+  in a terminal that isn't known to open links. The states of settled, failed and HELD lines are links too, without an
+  underline (Cmd-click or Ctrl-click, as your terminal does it); `status` prints the address of a held one. See
+  [links](#colours-fonts-and-icons).
 - **`TIME USED`**: the same as tiles: `■` is the time used so far, `□` the time left (without Rich: `#` and `.`). It is not
   progress: the CLI reports nothing while a session runs (open, serve and settle are one step).
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
@@ -163,12 +172,13 @@ What the labels mean:
   wallet's channels, then `resolve` each line. If a stopped or STALE run left held lines, STATUS names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
 - **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
-- The full layout needs about 90 columns, and about 60 rows for a job of 8 lines. A narrower terminal leaves out the TOKENS
+- The full layout needs about 110 columns, and about 60 rows for a job of 8 lines. A narrower terminal leaves out the TOKENS
   and TOOK columns and part of the expanded row. A shorter one leaves out, in this order, part of the spacing, `INFO`,
   `RECENT MINERS`, `LOG`, and parts of `STATUS`. In 24 rows a run still has its figures, the table with the expanded row,
   `STATUS` and the keys.
-- The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
-  variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
+- The view shows miners as 8-character prefixes. It never shows replies, the keystore path, the password variable or the
+  command line. A channel id is not visible on the screen either, so a screenshot is safe to share, but it is inside the link
+  to the explorer: a copy of the terminal's raw output can carry it. The view never opens the run's lock file.
 
 ### Colours, fonts and icons
 
@@ -184,6 +194,9 @@ terminal settings can still change it:
 - **Font**: the design uses JetBrains Mono. Any monospace font works; the size of the tiles and the clock depends on it.
 - **The clock's icon**: `FLOPONCE_ICONS=nerd` uses the design's own shape and needs a Nerd Font in the terminal.
   `FLOPONCE_ICONS=none` leaves it out.
+- **Links** need Rich and a terminal that is known to open them: iTerm2, VS Code, Cursor, Ghostty, kitty, WezTerm, Zed, Warp,
+  Alacritty, Windows Terminal, and GNOME Terminal and others that use VTE. The macOS Terminal app has none, and tmux and
+  screen may drop them. `FORCE_HYPERLINK=1` shows them anyway, `FORCE_HYPERLINK=0` never.
 
 ## A `floponce` command
 

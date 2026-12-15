@@ -80,9 +80,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 FAKE = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 a = sys.argv; m = a[a.index("--miner") + 1]; mode = os.environ.get("FAKE_MODE", "ok")
 with open(os.environ["FAKE_LOG"], "a") as f: f.write(m + "\n")
+time.sleep(float(os.environ.get("FAKE_WAIT", 0)))
 if mode == "ok": print(json.dumps({"reply": "A summary. " * 200, "channel": "0xabc", "settle_tx": "0xdef", "miner": m, "completion_tokens": 812,
                                    "finish_reason": "stop", "cooperative": True, "verified_turns": 1}))
 elif mode == "short": print(json.dumps({"reply": "Too short.", "channel": "0xabc", "settle_tx": "0xdef"}))
@@ -316,7 +317,7 @@ class T(unittest.TestCase):
         finally: p.kill(); p.communicate(timeout=20)
         self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
-        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   TIME USED: #( \.)+ ")
+        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   EXPLORER -      TIME USED: #( \.)+ ")
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -588,6 +589,93 @@ class T(unittest.TestCase):
         if os.environ.get("FLOPONCE_WRITE_GOLDEN"): Path(GOLDEN).write_text(got)
         self.assertEqual(got, Path(GOLDEN).read_text())
 
+ME, SEEN = "5WalletOfThisRun", "0x" + "a" * 64
+class Explorer(http.server.BaseHTTPRequestHandler):
+    """A block explorer that lists, next to this run's channel, the ones that are not it."""
+    def do_GET(self):
+        self.server.asked.append((self.path, str(self.headers))); kind = self.server.kind; miner = self.path.split("miner=")[-1]; t = int(time.time() * 1000)
+        row = lambda agent, ch, at, m=miner: dict(agent=agent, miner=m, channelId=ch, openedAt=at, status="open")
+        rows = [row("5SomebodyElse", "0x" + "1" * 64, t + 9000), row(ME, "0x" + "2" * 64, t - 60000), row(ME, "0x" + "3" * 64, t + 9000, "5OtherMiner"), row(ME, "0x4\x1b]8;;", t + 9000),
+                row(ME, "0x" + "5" * 64, None), row(ME, "0x" + "6" * 64, t - 50), row(ME, SEEN, t)]
+        if kind == "hangs": time.sleep(6)
+        body = {"garbage": "<html>", "list": "[1]", "odd": json.dumps({"data": [None, 7]}), "none": json.dumps({"data": rows[:5]})}.get(kind, json.dumps({"data": rows}))
+        try: self.send_response(500 if kind == "error" else 200); self.end_headers(); self.wfile.write(body.encode())
+        except OSError: pass                              # the run was over first
+    def log_message(self, *a): pass
+
+# `run` with another explorer, its questions after .1 s, and a time limit of a few seconds for the CLI
+EXPLORED = """import importlib.util, random, sys
+s = importlib.util.spec_from_file_location("floponce", sys.argv[1]); f = importlib.util.module_from_spec(s); s.loader.exec_module(f); random.seed(7)
+f.EXPLORER, f.LOOK_AT, limit, run = sys.argv[2], (.1, .2, .3), float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _: run(cmd, limit)
+sys.argv = sys.argv[3:]; f.main()"""
+class E(unittest.TestCase):
+    """The channel of the session that runs, from the block explorer."""
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=cls.srv.serve_forever, daemon=True).start(); cls.ix = f"http://127.0.0.1:{cls.srv.server_port}"
+        cls.ex = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Explorer); cls.ex.daemon_threads = True; cls.ex.asked, cls.ex.kind = [], "ok"
+        threading.Thread(target=cls.ex.serve_forever, daemon=True).start(); cls.url = f"http://127.0.0.1:{cls.ex.server_port}"
+    @classmethod
+    def tearDownClass(cls):
+        for x in (cls.srv, cls.ex): x.shutdown(); x.server_close()
+    def setUp(self):
+        self.ex.asked.clear(); self.ex.kind = "ok"; self.new()
+    def new(self):
+        self.d = tempfile.mkdtemp(); self.db, self.log, self.jobs, self.reg, self.key = (os.path.join(self.d, x) for x in ("l.db", "calls", "jobs.jsonl", "reg.db", "key.json"))
+        Path(self.d, "cli").write_text(FAKE); Path(self.jobs).write_text(json.dumps({"id": "l0", "key": "k#1", "prompt": "Summarise: " + "text " * 100}) + "\n")
+        Path(self.key).write_text(json.dumps({"address": ME, "encoded": "SECRET", "meta": {}}))
+    def start(self, mode="ok", *extra, wait=.5, limit=20, url=None):
+        return subprocess.Popen([sys.executable, "-c", EXPLORED, TOOL, url or self.url, str(limit), "--db", self.db, "run", self.jobs, "--keystore", self.key, "--cli", f"{sys.executable} {self.d}/cli",
+                                 "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", "--max-misses", "2", "--registry", self.reg, *extra],
+                                env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log, FAKE_WAIT=str(wait)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def run_(self, *a, **k):
+        p = self.start(*a, **k); out, err = p.communicate(timeout=30); self.assertNotIn("Traceback", err); self.assertNotIn(ME, out + err)
+        return p.returncode, re.sub(r"(?m)^\d\d:\d\d:\d\d ", "", out), err
+    def rows(self, db=None, what="state, channel"):
+        c = sqlite3.connect(db or self.db); r = c.execute(f"SELECT {what} FROM {'work' if db else 'attempts'}").fetchall(); c.close(); return r
+    def calls(self): return Path(self.log).read_text().split() if os.path.exists(self.log) else []
+    def tool(self, *a): return subprocess.run([sys.executable, TOOL, "--db", self.db, *a], capture_output=True, text=True).stdout
+    def test_the_run_learns_its_channel_while_the_session_runs(self):
+        p = self.start(wait=3)
+        for _ in range(100):
+            if os.path.exists(self.db) and os.path.exists(self.log) and (r := self.rows()) and r[0][1]: break
+            time.sleep(.05)
+        self.assertEqual(self.rows(), [("opening", SEEN)]); self.assertIsNone(p.poll())                   # of the seven channels in the answer, this run's newest
+        p.communicate(timeout=20); self.assertEqual(self.rows(), [("settled", "0xabc")])                   # the CLI has the last word
+        (path, headers), = self.ex.asked; self.assertEqual(path, f"/api/compute-channels?limit=100&miner={self.calls()[0]}")          # one question, about the miner
+        for private in (ME, "SECRET", "key.json", "Summarise"): self.assertNotIn(private, path + headers)
+        self.assertIn("User-Agent: floponce/0.1\n", headers)
+    def test_an_early_channel_changes_no_decision(self):
+        """Each outcome of the CLI, with and without the explorer's id: the same output, states, sessions and work keys, now and in the next run."""
+        for mode, limit, ch, states in (("ok", 20, "0xabc", ["settled"]), ("short", 20, "0xabc", ["settled"]), ("fail", 20, SEEN, ["failed"] * 3), ("nooffer", 20, None, ["noffer"] * 2), ("fee", 20, None, ["noffer"] * 2),
+                                        ("unknown", 20, "0x123", ["unknown"]), ("errchannel", 20, "0x" + "9" * 64, ["unknown"]), ("sleep", .8, SEEN, ["unknown"])):
+            got = []
+            for extra in ((), ("--no-explorer",)):
+                self.new(); self.ex.asked.clear(); first = self.run_(mode, *extra, limit=limit); rows = self.rows(); self.assertEqual([s for s, _ in rows], states, mode)
+                self.assertEqual({c for _, c in rows}, {ch if not extra or ch != SEEN else None}, (mode, extra)); self.assertEqual(len(self.ex.asked), 0 if extra else len(states))
+                got.append((first, self.rows(self.reg, "key, state"), len(self.calls()), self.run_("ok", "--no-explorer", wait=0), [s for s, _ in self.rows()], len(self.calls()), self.rows(self.reg, "key, state")))
+            self.assertEqual(*got, mode)
+        self.assertEqual([s for s, _ in self.rows()], ["unknown"])                                          # the last one was held in the second run as well
+    def test_a_held_line_keeps_the_channel(self):
+        p = self.start("sleep")
+        for _ in range(100):
+            if os.path.exists(self.db) and os.path.exists(self.log) and self.rows()[0][1]: break
+            time.sleep(.05)
+        p.send_signal(__import__("signal").SIGTERM); p.communicate(timeout=20); self.assertEqual(self.rows(), [("opening", SEEN)])
+        url = f"https://testnet.flopscan.io/channels/{SEEN}"; self.assertIn(f"HELD l0: channel {SEEN}: run interrupted. Check it (`flop channel ...` or {url}), then `resolve l0", self.tool("status"))
+        self.assertNotIn(SEEN, self.tool("watch", "--once")); self.run_(wait=0); self.assertEqual(len(self.calls()), 1)      # held: not opened again
+        self.assertIn("1 attempt(s) of l0 marked failed", self.tool("resolve", "l0", "--retry", "--registry", self.reg)); self.run_(wait=0)
+        self.assertEqual(self.rows(), [("failed", SEEN), ("settled", "0xabc")])
+    def test_the_explorer_is_not_asked(self):
+        for extra, key in ((("--no-explorer",), None), (("--dry-run",), None), ((), "no file"), ((), "{}"), ((), "not json"), ((), '{"address": 7}'), ((), '["address"]')):
+            self.new(); os.remove(self.key) if key == "no file" else key and Path(self.key).write_text(key)
+            rc, out, _ = self.run_("ok", *extra); self.assertEqual((rc, self.ex.asked), (0, []), (extra, key)); self.assertEqual([s for s, _ in self.rows()], [] if "--dry-run" in extra else ["settled"])
+    def test_an_explorer_that_fails_changes_and_delays_nothing(self):
+        want = None
+        for kind in ("ok", "none", "error", "garbage", "list", "odd", "hangs", "gone"):
+            self.new(); self.ex.kind = kind; t0 = time.monotonic(); got = self.run_("fail", "--tries", "1", url="http://127.0.0.1:9" if kind == "gone" else None); took = time.monotonic() - t0
+            self.assertLess(took, 5, kind); want = want or got; self.assertEqual(got, want, kind); self.assertEqual(self.rows(), [("failed", SEEN if kind == "ok" else None)], kind)
+
 class V(unittest.TestCase):
     """The view model and helpers, in process."""
     @classmethod
@@ -771,12 +859,13 @@ class V(unittest.TestCase):
                     self.assertEqual(frame(a[:k]), frame(b[:k]), (at, w, h))
     def test_the_line_in_session_is_expanded_in_the_table(self):
         row = lambda w, v=None: next(l for l in self.text(v or self.session(), w) if "└ " in l).strip("│ ")
-        for w in (112, 99, 95, 92): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$" if w < 112 else r"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   TIME USED: ■ ■( □){16} ┘$")
-        for w in (79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
+        for w, n in ((132, 20), (112, 10), (102, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   EXPLORER –      TIME USED: ■( [■□]){{{n - 1}}} +┘$")
+        for w in (101, 90, 85): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   EXPLORER –      TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
+        for w in (84, 79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
         for w in (60, 50): self.assertRegex(row(w), r"^└ LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
         for w in (40, 60, 79, 112, 200):
             v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]; text = "\n".join(self.text(v, w))
-            self.assertNotIn("TIME USED", text); self.assertNotIn("LIMIT", text); self.assertRegex(row(w, v), r"^└ .*TOOK 2:12 +┘$")             # no limit: no bar, none made up
+            self.assertNotIn("TIME USED", text); self.assertNotIn("LIMIT", text); self.assertRegex(row(w, v), r"^└ .*TOOK 2:12(   EXPLORER –)? +┘$")             # no limit: no bar, none made up
         for name in self.STATES:
             for w, h in ((60, 23), (80, 30), (112, 60), (112, None), (200, 60)):
                 title = self.STATES[name][2]; tint = {"IN SESSION": "@run", "WAITING": "@wait"}.get(title); s = self.f.screen(self.state(name), w, h); on = []
@@ -785,6 +874,64 @@ class V(unittest.TestCase):
                     self.assertEqual(len(styles), 1, (name, w, h, i)); on += [i] if styles != {""} else []; self.assertIn("@" + styles.pop(), ("@", tint))                     # all of the row, between the borders
                 self.assertEqual(len(on), 0 if not tint else 3 if (h or 99) > 23 else 2, (name, w, h)); self.assertEqual(on, list(range(on[0], on[0] + len(on))) if on else [])
                 if on: self.assertIn("line-1", "".join(t for t, _ in s[on[0]])); self.assertIn("└ ", "".join(t for t, _ in s[on[-1]])); self.assertEqual({st for i in on for t, st in s[i][1:-1] if set(t) & set("│└┘")}, {("amber" if tint == "@wait" else self.f.BORDER) + tint})
+    CH = "0x" + "c" * 64; URL = "https://testnet.flopscan.io/channels/" + CH
+    def with_channels(self, name, channel=CH, mode="live"):
+        """The view of a ledger in which every attempt has this channel, and the view of the same ledger without any."""
+        real = self.f.view; seen = []
+        with unittest.mock.patch.object(self.f, "view", lambda s, *a: seen.append(s) or real(s, *a)): self.state(name, mode)
+        return [real(dict(seen[0], attempts=[dict(x, channel=c) for x in seen[0]["attempts"]]), mode) for c in (channel, None)]
+    def links(self, lines): return [(t, t.url) for ps in lines for t, _ in ps if getattr(t, "url", None)]
+    def test_the_view_has_one_field_for_the_link(self):
+        for name in self.STATES:
+            for mode in ("live", "watch"):
+                v, bare = self.with_channels(name, mode=mode); want = {r["line"]: self.URL if r["state"] in ("settled", "failed", "HELD", "in session") else None for r in v["rows"]}
+                self.assertEqual({r["line"]: r["link"] for r in v["rows"]}, want, name); self.assertEqual({r["link"] for r in bare["rows"]} - {None}, set())
+                for r in v["rows"] + bare["rows"]: del r["link"]
+                self.assertEqual(v, bare); self.assertNotIn(self.CH[:12], str(v))                           # nothing else in it knows the channel
+        for odd in ("0xabc", "0x" + "C" * 64, self.CH + "\n", "0x" + "c" * 60 + "\x1b]8;", "", 7): self.assertEqual({r["link"] for r in self.with_channels("session", odd)[0]["rows"]}, {None}, odd)
+        retry = self.f.view(self.snap([dict(line="a", state="failed", channel=self.CH)], dict(phase="waiting_fee", line="a", tries=3, cap=9, lines='[{"id": "a"}]'), live="LIVE"))
+        self.assertEqual([(r["state"], r["link"]) for r in retry["rows"]], [("waiting", None)])              # what it waits for is another session
+    def test_the_link_to_the_explorer(self):
+        for name in self.STATES:
+            v, bare = self.with_channels(name)
+            for w in (40, 60, 80, 84, 85, 101, 102, 112, 132):
+                for h in (16, 23, 40, None):
+                    s = self.f.screen(v, w, h, links=True); flat = lambda lines: ["".join(t for t, _ in ps) for ps in lines]; text = flat(s); got = self.links(s); at = (name, w, h)
+                    self.assertEqual({u for _, u in got} - {self.URL}, set()); self.assertNotIn("0xc", "".join(text)); self.assertNotIn("http", "".join(text)); rows = self.table(text)
+                    words = [w_ for l in rows for w_ in re.findall(r"(?:■ )(settled|failed|HELD|in session)", l)]; detail = name == "session" and w >= 85
+                    self.assertEqual(sorted(t for t, _ in got), sorted(words + ["tx ↗"] * detail), at)           # the state of each line, and the one in the detail line
+                    self.assertEqual({st for ps in s for t, st in ps if t == "tx ↗"}, {"link@run"} if detail else set())
+                    for off in (self.f.screen(v, w, h), self.f.screen(bare, w, h, links=True)):               # no links here, or none known yet: a dash, as wide
+                        self.assertEqual(self.links(off), []); self.assertEqual(flat(off), [l.replace("tx ↗", "–   ") for l in text], at)
+                        self.assertEqual(sum("EXPLORER –  " in l for l in flat(off)), int(detail), at); self.assertNotIn("link", {st.split("@")[0] for ps in off for _, st in ps})
+                    for color in (False, True): self.assertNotRegex("".join(self.f.plain(v, w + 1, h, color)), r"\x1b\]|http|0xc")
+    def test_which_terminals_get_links(self):
+        for env, want in (({}, False), (dict(TERM_PROGRAM="Apple_Terminal"), False), (dict(TERM="xterm-256color"), False), (dict(TERM_PROGRAM="iTerm.app"), True), (dict(TERM_PROGRAM="vscode"), True), (dict(TERM_PROGRAM="ghostty"), True),
+                          (dict(TERM="xterm-kitty"), True), (dict(VTE_VERSION="7200"), True), (dict(VTE_VERSION="4602"), False), (dict(VTE_VERSION="x"), False), (dict(WT_SESSION="1"), True), (dict(TERM_PROGRAM="iTerm.app", TMUX="/x,1,0"), False),
+                          (dict(TERM_PROGRAM="tmux", TERM="tmux-256color"), False), (dict(VTE_VERSION="7200", TERM="screen"), False), (dict(TERM_PROGRAM="Apple_Terminal", FORCE_HYPERLINK="1"), True), (dict(TMUX="x", FORCE_HYPERLINK="1"), True),
+                          (dict(TERM_PROGRAM="vscode", FORCE_HYPERLINK="0"), False), (dict(TERM_PROGRAM="vscode", FORCE_HYPERLINK=""), True)):
+            with unittest.mock.patch.dict(os.environ, env, clear=True): self.assertIs(self.f.links_ok(), want, env)
+    @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
+    def test_rich_writes_links_only_where_they_work(self):
+        from rich.console import Console
+        sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
+        for system in ("truecolor", "256", "standard"):
+            for no_color in (False, True):
+                out = {}
+                for links in (True, False):
+                    c = Console(file=io.StringIO(), width=116, height=60, color_system=system, force_terminal=True, no_color=no_color, _environ={})
+                    c.print(floponce_ui.frame(lambda w, h: self.f.screen(self.with_channels("session")[0], w - 1, h - 1, links=links), c)); out[links] = c.file.getvalue()
+                opened = re.findall(r"\x1b\]8;id=\d+;([^\x1b]+)\x1b\\(?:\x1b\[([\d;]*)m)?([^\x1b]+)(?:\x1b\[0m)?\x1b\]8;;\x1b\\", out[True]); at = (system, no_color)
+                self.assertEqual([(u, t) for u, _, t in opened], [(self.URL, t) for t in ("in session", "tx ↗", "settled", "HELD", "failed")], at); self.assertNotIn("\x1b]", out[False])
+                self.assertEqual([bool(re.search(r"(^|;)4(;|$)", sgr)) for _, sgr, _ in opened], [False, True, False, False, False], at)          # only the one in the detail line is underlined
+                strip = lambda x: re.sub(r"\x1b\]8;[^\x1b]*\x1b\\|\x1b\[[\d;]*m", "", x); self.assertEqual(strip(out[True]).replace("tx ↗", "–   "), strip(out[False]), at)
+    def test_the_running_view_links_where_the_terminal_can(self):
+        v = self.with_channels("session")[0]
+        for ok in (True, False):
+            got = []; ui = unittest.mock.Mock(); ui.live = lambda lines, mode: got.extend(lines(112, 60)) or ui
+            with unittest.mock.patch.object(self.f, "rich_ui", lambda: ui), unittest.mock.patch.object(self.f, "links_ok", lambda: ok), unittest.mock.patch.object(self.f, "snapshot", lambda p: dict(attempts=[])), \
+                 unittest.mock.patch.object(self.f, "view", lambda *a: v): self.f.live_view("l.db", False, "live", self.f.Keys())
+            self.assertEqual(bool(self.links(got)), ok)
     def test_time_tiles(self):
         for w in (79, 112, 200):
             for used in (0, 132, 900, 1799, 1800, 1860):
@@ -929,7 +1076,7 @@ class V(unittest.TestCase):
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
             for style, _ in floponce_ui.STYLE.values(): 
                 self.assertEqual({k for k in style if "@" not in k}, set(self.f.SGR) | {""})
-                for v in (self.session(), self.state("wallet"), self.state("fee")): self.assertLessEqual({st for ps in self.f.screen(v, 112) for _, st in ps}, set(style))     # the tinted ones too
+                for v in (self.session(), self.state("wallet"), self.state("fee"), self.with_channels("session")[0]): self.assertLessEqual({st for ps in self.f.screen(v, 112, links=True) for _, st in ps}, set(style))     # the tinted ones too
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
     def test_rich_colours_per_terminal(self):
         from rich.console import Console

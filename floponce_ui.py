@@ -7,6 +7,7 @@ import sys
 
 from rich.console import Console, Group
 from rich.live import Live
+from rich.style import Style
 from rich.text import Text
 
 # The designer's palette, on its own dark background, so it looks the same in a light and a dark terminal. A terminal with 256
@@ -23,18 +24,22 @@ def styles(system):
     """Style names of screen() -> Rich styles for one colour system, and the style of the whole area."""
     system = system if system in PALETTE else "standard"; c = PALETTE[system]; on = "default" if c["bg"] == "black" else c["bg"]
     bold = "" if c["bg"] == "black" else "bold "
-    s = {"": c["text"], "b": f"bold {c['text']}", "CYAN": bold + c["cyan"], "AMBER": bold + c["amber"], "RED": bold + c["red"]}
+    s = {"": c["text"], "b": f"bold {c['text']}", "CYAN": bold + c["cyan"], "AMBER": bold + c["amber"], "RED": bold + c["red"], "link": f"{bold}underline {c['cyan']}"}
     s.update({k: c[k] for k in ("white", "grey", "dot", "cyan", "amber", "tile", "red")})
     s.update({k: f"{bold}{c['bg']} on {c[k2]}" if bold or k != "chip" else "reverse" for k, k2 in (("badge", "green"), ("chip", "grey"), ("warn", "amber"))})
     s.update({f"{k}@{name}": f"{st} on {tint}" if tint else st for name, tint in TINT[system].items() for k, st in list(s.items()) if "reverse" not in st and " on " not in st})
     return s, f"{c['text']} on {on}"
 STYLE = {system: styles(system) for system in PALETTE}
 
+def linked(t, style):
+    """The style of a piece, with the address that a floponce.Link opens."""
+    url = getattr(t, "url", None); return Style.parse(style) + Style(link=url) if url else style
+
 def render(lines, system="truecolor", margin=0):
     """screen() lines -> Rich; never markup (ids and notes are data). Every row is filled to the same width."""
     style, area = STYLE.get(system) or STYLE["standard"]; side = " " * margin
     width = max([0] + [sum(len(t) for t, _ in ps) for ps in lines])
-    return Group(*(Text.assemble(side, *((t, style[s]) for t, s in ps), " " * (width - sum(len(t) for t, _ in ps)) + side,
+    return Group(*(Text.assemble(side, *((t, linked(t, style[s])) for t, s in ps), " " * (width - sum(len(t) for t, _ in ps)) + side,
                                  style=area, no_wrap=True, overflow="crop") for ps in lines))
 
 def frame(get_lines, console):
