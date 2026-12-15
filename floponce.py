@@ -72,6 +72,25 @@ def reply_check(reply, prompt, ratio, min_chars):
     if ch and sum(1 for x in ch if x in pn) / len(ch) > 0.5: return "reply copies the prompt"
     return None
 
+# ---------- shared work registry (optional): one key per unit of work, across ledgers and tools ----------
+# A line may carry "key" (e.g. "gh:flop-labs/network#3742"). With --registry, the key is claimed in that SQLite file in
+# the same step as the ledger's "opening" row, so a rebuilt job file with new ids, a second ledger, or another tool that
+# uses the same registry can never pay the same work twice. Only keys and states are stored, never prompts or replies.
+def registry(path):
+    r = sqlite3.connect(path, isolation_level=None, timeout=30); r.execute("PRAGMA journal_mode=WAL")
+    r.execute("CREATE TABLE IF NOT EXISTS work(key TEXT PRIMARY KEY, tool TEXT, line TEXT, ts INTEGER, state TEXT)")
+    return r
+def claim(r, key, line):
+    """True if this run now holds the key; False if any tool has claimed it (opening, unknown or settled)."""
+    try:
+        r.execute("INSERT INTO work(key, tool, line, ts, state) VALUES(?,?,?,?,?)", (key, "floponce", line, now(), "opening")); return True
+    except sqlite3.IntegrityError:
+        return False
+def settle_key(r, key, state):
+    if state == "settled": r.execute("UPDATE work SET state='settled', ts=? WHERE key=?", (now(), key))
+    elif state == "unknown": r.execute("UPDATE work SET state='unknown', ts=? WHERE key=?", (now(), key))
+    else: r.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state='opening'", (key,))   # nothing paid: free it
+
 # ---------- offers ----------
 def offers(indexers, model, max_flop, duration):
     out = []
@@ -154,6 +173,7 @@ def cmd_run(a):
     for lid, why in bad: log(f"skip {lid}: {why}")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
     misses = nmiss = 0
+    reg = registry(a.registry) if a.registry else None
     for j in todo:
         while True:
             state, rows = line_state(c, j["id"])
@@ -178,6 +198,8 @@ def cmd_run(a):
             c.execute("BEGIN IMMEDIATE")                       # re-check and record the open in one transaction
             if line_state(c, j["id"])[0] != "open" or opened() >= a.cap or per_miner(o["miner"]) >= a.per_miner:
                 c.execute("ROLLBACK"); continue
+            if reg is not None and j.get("key") and not claim(reg, j["key"], j["id"]):
+                c.execute("ROLLBACK"); log(f"{j['id']}: work key {j['key']} already claimed in the registry: skipped"); break
             aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars) VALUES(?,?,?,?,?,?,?,?)",
                             (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"], "opening", len(j["prompt"]))).lastrowid
             c.execute("COMMIT")
@@ -185,6 +207,7 @@ def cmd_run(a):
             r = run_session(a, o, j["prompt"], mt)
             c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=? WHERE id=?",
                       (r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), aid))
+            if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
             log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}")
             if r["state"] == "settled":
                 why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
@@ -209,6 +232,11 @@ def cmd_resolve(a):
     c = db(a.db); n = c.execute("UPDATE attempts SET state=? WHERE line=? AND state IN ('unknown','opening')",
                                 ("settled" if a.settled else "failed", a.line)).rowcount
     print(f"{n} attempt(s) of {a.line} marked {'settled' if a.settled else 'failed (line may run again)'}")
+    if a.registry:
+        r = registry(a.registry)
+        k = (r.execute("UPDATE work SET state='settled' WHERE line=? AND tool='floponce'", (a.line,)) if a.settled else
+             r.execute("DELETE FROM work WHERE line=? AND tool='floponce' AND state IN ('opening','unknown')", (a.line,))).rowcount
+        print(f"registry: {k} key(s) {'settled' if a.settled else 'freed'}")
 
 def accepted(c, a):
     out = {}
@@ -250,12 +278,13 @@ def main():
     r.add_argument("--min-chars", type=int, default=300); r.add_argument("--gap", type=float, default=5)
     r.add_argument("--wait", type=int, default=120); r.add_argument("--max-waits", type=int, default=30)
     r.add_argument("--max-misses", type=int, default=20, help="stop the run after this many refused opens (nothing opened)")
+    r.add_argument("--registry", help="shared SQLite work registry: lines with a 'key' are paid once across ledgers and tools")
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     sp.add_parser("status")
     s = sp.add_parser("resolve"); s.add_argument("line"); g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--settled", action="store_true"); g.add_argument("--retry", action="store_true")
+    g.add_argument("--settled", action="store_true"); g.add_argument("--retry", action="store_true"); s.add_argument("--registry")
     for name in ("render", "export"):
         x = sp.add_parser(name); x.add_argument("--out", required=True); x.add_argument("--jobs")
         x.add_argument("--ratio", type=float, default=4.0); x.add_argument("--min-chars", type=int, default=300)

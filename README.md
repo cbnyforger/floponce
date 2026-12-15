@@ -39,6 +39,12 @@ One JSON object per line:
 `id` and `prompt` are required; `id` must be unique and stable (it is what makes a line "paid once"). `max_tokens`,
 `title` and `url` are optional; `title` and `url` appear on the rendered page.
 
+**Work keys (optional).** Give a line a `key` for the unit of work, e.g. `"key": "gh:flop-labs/network#3742"`, and run with
+`--registry work.db`. The key is claimed in that file together with the ledger's open, so a rebuilt job file with new ids,
+a second ledger, or another tool that uses the same registry never pays the same work twice. A key is freed only when
+nothing was paid (offer gone, open refused, failed with no channel). The registry stores keys and states only, never
+prompts or replies. Pick keys that change when the work should be bought again (e.g. add a revision).
+
 [`examples/github_digest.py`](examples/github_digest.py) builds a job file from a GitHub repo's newest issues:
 
 ```

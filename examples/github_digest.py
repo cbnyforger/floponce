@@ -32,7 +32,7 @@ def main():
         j, t = thread(a.repo, i["number"])
         if len(t) < 800 or any(s in t.lower() for s in skip): continue
         t = t[: a.max_chars]; w = int(max(150, min(600, round(len(t) / 12, -1))))
-        print(json.dumps(dict(id=f"issue-{i['number']}", title=f"#{i['number']}: {j['title']}", url=j["url"],
+        print(json.dumps(dict(id=f"issue-{i['number']}", key=f"gh:{a.repo}#{i['number']}", title=f"#{i['number']}: {j['title']}", url=j["url"],
                               prompt=f"{ASK.format(w=w)}\n\n<thread>\n{t}\n</thread>")))
         out += 1
         if out >= a.n: break

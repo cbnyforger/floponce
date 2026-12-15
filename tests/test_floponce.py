@@ -68,6 +68,20 @@ class T(unittest.TestCase):
         self.run_tool("fee", "--tries", "1", "--cap", "1", "--max-misses", "3")   # every open refused on fees: nothing counts
         self.assertTrue(all(s == "noffer" for _, s in self.states()))
         self.run_tool("ok", "--cap", "1"); self.assertIn(("l0", "settled"), self.states())
+    def test_registry_pays_work_once_across_ledgers(self):
+        reg = os.path.join(self.d, "work.db")
+        with open(self.jobs, "w") as f: f.write(json.dumps({"id": "a1", "key": "gh:x#1", "prompt": "Summarise: " + "text " * 100}) + "\n")
+        self.run_tool("ok", "--registry", reg)
+        with open(self.jobs, "w") as f: f.write(json.dumps({"id": "renamed", "key": "gh:x#1", "prompt": "Summarise: " + "text " * 100}) + "\n")
+        other = os.path.join(self.d, "other.db"); env = dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log)
+        subprocess.run([sys.executable, TOOL, "--db", other, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix,
+                        "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", "--registry", reg], env=env, capture_output=True)
+        self.assertEqual(len(self.calls()), 1)                       # same key, new id, new ledger: not paid again
+    def test_registry_frees_key_when_nothing_paid(self):
+        reg = os.path.join(self.d, "work.db")
+        with open(self.jobs, "w") as f: f.write(json.dumps({"id": "a1", "key": "gh:x#2", "prompt": "Summarise: " + "text " * 100}) + "\n")
+        self.run_tool("fail", "--registry", reg, "--tries", "1")
+        self.assertEqual(sqlite3.connect(reg).execute("SELECT count(*) FROM work").fetchone()[0], 0)
     def test_cap(self):
         self.run_tool("ok", "--cap", "2"); self.assertEqual(len(self.calls()), 2)
     def test_guard_blocks_prefill_heavy(self):
