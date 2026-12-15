@@ -175,10 +175,10 @@ class T(unittest.TestCase):
         import fcntl
         self.run_tool("ok", "--cap", "0"); before = self.status_row(); f = open(self.db + ".lock", "w"); fcntl.flock(f, fcntl.LOCK_EX)
         out = self.run_tool(); f.close(); self.assertIn("another floponce run", out.stderr); self.assertEqual(self.status_row(), before)
-    def start_sleeping_run(self):
+    def start_sleeping_run(self, *extra):
         env = dict(os.environ, FAKE_MODE="sleep", FAKE_LOG=self.log)
         p = subprocess.Popen([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix,
-                              "--rpc", "http://127.0.0.1:9", "--gap", "0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              "--rpc", "http://127.0.0.1:9", "--gap", "0", *extra], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for _ in range(200):
             try:
                 if self.states() == [("l0", "opening")] and self.status_row()["phase"] == "in_session": return p
@@ -273,6 +273,45 @@ class T(unittest.TestCase):
             rc, out = self.live_run("sleep", *extra, keys=b"\x03", when=self.in_session)
             self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertRegex(out, r"DONE\s+interrupted \(Ctrl-C\); l0 is HELD until resolve")
             self.assertEqual(self.states(), [("l0", "opening")]); self.assertEqual(self.status_row()["phase"], "stopped")
+
+    # ---------- --wallet-lock: one wallet shared with other tools ----------
+    def waiting(self):
+        try: return self.status_row()["phase"] == "waiting_wallet"
+        except (sqlite3.Error, TypeError): return False
+    def test_wallet_lock_waits_in_the_live_view_then_runs_and_frees_it(self):
+        lock = os.path.join(self.d, "w.lock")
+        for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
+            self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm", self.log) if os.path.exists(f)]
+            os.mkdir(lock); seen = []
+            def free():
+                for _ in range(200):
+                    if self.waiting(): break
+                    time.sleep(0.05)
+                time.sleep(1.5); seen.append(self.calls()); os.rmdir(lock)      # the view redraws once a second
+            t = threading.Thread(target=free); t.start(); rc, out = self.live_run("ok", "--wallet-lock", lock, *extra); t.join()
+            self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
+            self.assertRegex(out, r"WAITING\s+another program is using this wallet"); self.assertNotIn("w.lock", out)
+            self.assertFalse(os.path.exists(lock))
+    def test_wallet_lock_is_held_in_session_and_freed_on_ctrl_c_and_hangup(self):
+        import signal
+        lock = os.path.join(self.d, "w.lock")
+        for sig, rc in ((signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+            p = self.start_sleeping_run("--wallet-lock", lock); self.assertTrue(os.path.isdir(lock))
+            p.send_signal(sig); p.communicate(timeout=20); self.assertEqual(p.returncode, rc); self.assertFalse(os.path.exists(lock))
+            self.assertEqual(self.states(), [("l0", "opening")])
+    def test_wallet_lock_of_another_program_is_never_removed(self):
+        lock = os.path.join(self.d, "w.lock"); os.mkdir(lock); self.one_line()
+        p = self.run_tool("ok", "--wallet-lock", lock)               # --wait 0: gives up at once
+        self.assertEqual(p.returncode, 0); self.assertIn("the wallet was still in use: stopping", p.stdout)
+        rc, out = self.live_run("ok", "--wallet-lock", lock, keys=b"\x03", when=self.waiting)
+        self.assertEqual(rc, 130); self.assertIn("nothing was in session", out)
+        self.assertTrue(os.path.isdir(lock)); self.assertEqual((self.calls(), self.states()), ([], []))
+        self.run_tool("ok", "--wallet-lock", lock, "--dry-run"); self.assertIn("dry run: would open", self.status_row()["note"])   # no wait
+    def test_wallet_lock_is_not_awaited_when_nothing_is_left_to_pay(self):
+        lock = os.path.join(self.d, "w.lock"); self.one_line(); self.run_tool("ok"); os.mkdir(lock)
+        self.assertIn("l0: done", self.run_tool("ok", "--wallet-lock", lock).stdout); self.assertEqual(self.status_row()["stop_reason"], "end of the job file")
+        p = self.run_tool("ok", "--wallet-lock", os.path.join(self.d, "none", "w.lock")); self.assertIn("--wallet-lock: the folder", p.stderr)
 
     # ---------- `run` prints exactly what floponce 0.1 printed (unattended jobs parse it) ----------
     def seeded_run(self, d, mode, jobs, *extra, tool=TOOL):

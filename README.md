@@ -202,6 +202,9 @@ Keep `floponce_ui.py` next to `floponce.py` if you want the Rich view. Python fo
 - Leave `--gap` and `--wait` at their defaults when you use the public indexers. Each attempt reads one page (500 offers)
   from each indexer.
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
+- If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
+  folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
+  program must do the same. After a crash or a `kill`, remove the folder yourself once nothing uses the wallet.
 
 ## Roadmap
 

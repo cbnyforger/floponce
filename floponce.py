@@ -14,7 +14,7 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, fcntl, json, math, os, random, re, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
+import argparse, fcntl, json, math, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
@@ -199,8 +199,45 @@ def note(c, **f):
     except Exception:
         pass
 
+class WalletLock:
+    """--wallet-lock DIR: a folder that exists while one program signs with the wallet (mkdir is atomic, so any tool can share
+    it). Taken just before the first open, touched every minute, and removed at the end only if it is still this run's own."""
+    def __init__(self, path): self.path, self.ino, self.t, self.done = path, None, None, threading.Event()
+    def mine(self):
+        try: return self.ino is not None and os.stat(self.path).st_ino == self.ino
+        except OSError: return False
+    def take(self):
+        if self.mine(): return True
+        try: os.mkdir(self.path)
+        except FileExistsError: return False
+        self.ino = os.stat(self.path).st_ino
+        if not self.t: self.t = threading.Thread(target=self._keep, daemon=True); self.t.start()
+        return True
+    def _keep(self):
+        while not self.done.wait(60):
+            try: self.mine() and os.utime(self.path)
+            except OSError: pass
+    def release(self):
+        self.done.set()
+        try: self.mine() and os.rmdir(self.path)
+        except OSError: pass
+
+def wait_for_wallet(c, lock, line, limit):
+    """Wait until no other program uses the wallet; False after `limit` s. The live view counts the wait."""
+    t0 = time.monotonic()
+    while not lock.take():
+        w = int(time.monotonic() - t0)
+        if w >= limit: return False
+        if not w: log(f"the wallet is in use by another program; waiting up to {mmss(limit)}")
+        note(c, phase="waiting_wallet", line=line, miner=None, escrow=None,
+             note=f"another program is using this wallet; starts when it finishes ({mmss(w)})")
+        time.sleep(min(2, limit - w))
+    return True
+
 def cmd_run(a):
     jobs = load_jobs(a.jobs)
+    if a.wallet_lock and not os.access(os.path.dirname(os.path.abspath(a.wallet_lock)), os.W_OK):
+        sys.exit("--wallet-lock: the folder that would hold the lock doesn't exist or can't be written")
     lockf = open(a.db + ".lock", "w")                      # one run per ledger: a second process could pass the same checks
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: sys.exit(f"another floponce run holds {a.db}.lock; wait for it or use another --db")
@@ -218,6 +255,8 @@ def cmd_run(a):
     status_begin(c, a, verdicts)
     st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
     def stop(msg): log(msg); st["stop"] = msg
+    lock = WalletLock(a.wallet_lock) if a.wallet_lock and not a.dry_run else None
+    if lock: signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))     # closing the terminal also frees the wallet
     shown = None                                           # --live: the same read-only view, drawn under the log lines
     if a.live and not terminal_ok(): print("floponce: --live needs a terminal; running without the live view", file=sys.stderr)
     try:
@@ -238,6 +277,8 @@ def cmd_run(a):
                     log(f"{j['id']}: {tries} tries used, giving up")
                     note(c, phase="between", line=j["id"], miner=None, escrow=None, note=f"{tries} tries used, giving up"); break
                 if opened() >= a.cap: stop(f"cap of {a.cap} opened sessions reached"); return
+                if lock and not wait_for_wallet(c, lock, j["id"], a.wait * a.max_waits):
+                    stop("the wallet was still in use: stopping (if no other program uses it, remove the --wallet-lock folder)"); return
                 tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
                 note(c, phase="reading_offers", line=j["id"], miner=None, escrow=None, note="reading signed offers")
                 pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
@@ -311,6 +352,7 @@ def cmd_run(a):
         if isinstance(e, KeyboardInterrupt): raise KeyboardInterrupt(st["stop"] + ("" if st["line"] else "; nothing was in session")) from None
         raise
     finally:
+        if lock: lock.release()
         note(c, phase="stopped", stop_reason=st["stop"])
         if shown:
             if isinstance(sys.stdout, SafeOut): sys.stdout = sys.stdout.view
@@ -460,7 +502,7 @@ def view(s, rows=12, mode="watch"):
             if real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and len(real) >= tries else "") + scrub(real[-1]["detail"]))
             elif xs: use(xs[-1]); r.update(state="refused", miner="-", max="-", took="-",
                                            note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
-            if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "between", "starting"):
+            if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
                 r["state"] = "waiting" if phase.startswith("waiting") else "next"
         out.append(r)
     rank = {"running": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "queued": 5, "not run": 5}
@@ -494,7 +536,7 @@ def view(s, rows=12, mode="watch"):
                       (f"  try {len([x for x in by.get(cur, []) if x['state'] != 'noffer'])}/{tries}" if tries else ""),
                  bar=(el, lim, f"{mmss(el)} of {mmss(lim)}"), sub="one step: open + serve + settle. No progress until the CLI exits.", style="live")
     elif alive:
-        word = {"reading_offers": "READING OFFERS", "waiting_pool": "WAITING", "waiting_fee": "WAITING", "starting": "STARTING"}.get(phase, "")
+        word = {"reading_offers": "READING OFFERS", "waiting_pool": "WAITING", "waiting_fee": "WAITING", "waiting_wallet": "WAITING", "starting": "STARTING"}.get(phase, "")
         n.update(head=f"NOW  {scrub(cur) or '-'}  {word + '  ' if word else ''}{scrub(rs.get('note')) or 'between lines'}", style="live")
         if v["dry"]: n["sub"] = "dry run: nothing is opened or paid"
     elif live == "DONE":
@@ -677,6 +719,8 @@ def main():
     r.add_argument("--wait", type=int, default=120); r.add_argument("--max-waits", type=int, default=30)
     r.add_argument("--max-misses", type=int, default=20, help="stop the run after this many refused opens (nothing opened)")
     r.add_argument("--registry", help="shared SQLite work registry: lines with a 'key' are paid once across ledgers and tools")
+    r.add_argument("--wallet-lock", metavar="DIR", help="share the wallet with other tools: wait while this folder exists (up to "
+                   "--wait x --max-waits s), then hold it during the run")
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
