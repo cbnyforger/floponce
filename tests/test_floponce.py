@@ -302,7 +302,7 @@ class T(unittest.TestCase):
                 time.sleep(1.5); seen.append(self.calls()); os.rmdir(lock)      # the view redraws once a second
             t = threading.Thread(target=free); t.start(); rc, out = self.live_run("ok", "--wallet-lock", lock, *extra); t.join()
             self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
-            self.assertRegex(out, r"another program is using this wallet; starts when it finishes \(0:0\d\)"); self.assertRegex(out, r"l0\s+waiting"); self.assertNotIn("w.lock", out)
+            self.assertRegex(out, r"another program is using this wallet; starts when it finishes \(0:0\d\)"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
             self.assertFalse(os.path.exists(lock))
     def test_wallet_lock_is_held_in_session_and_freed_on_ctrl_c_and_hangup(self):
         import signal
@@ -434,45 +434,85 @@ class V(unittest.TestCase):
                     for must in ("PAID RUN" if mode == "live" else "READ-ONLY: SPENDS NOTHING", "job-6", "HELD", "fee multiplier 100.0x > 50x" if live == "LIVE" else "STALE: the run"):
                         self.assertIn(must, text, (mode, w, h))
         self.assertEqual(self.f.view(self.snap([], dict(st, dry_run=1), live="LIVE"), "live")["badge"][0], "DRY RUN: SPENDS NOTHING")
-        self.assertEqual(len(self.f.screen(self.f.view(self.snap([], dict(st, lines='[{"id": "a", "guard": null}]'), live="LIVE"), "live"), 112, 60)), 34)   # the full design
-    def session(self, used=132, mode="live", lines=8):
-        """view() of a run in session: the current line is `used` seconds into the CLI's 30:00; the others are settled, held, failed, refused, not run."""
-        ids = [f"line-{i}" for i in range(1, lines + 1)]
-        st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=9000, line="line-1", miner="5MinerAb", escrow=0.9, cap=20, tries=3, pool=70, fee=12.3,
-                  max_fee=50, duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": l, "guard": "too big" if l == "line-7" else None} for l in ids]))
-        snap = self.snap([dict(line="line-2", ts=8000, end_ts=8048, completion_tokens=1208), dict(line="line-3", state="unknown", detail="CLI killed", ts=8100, end_ts=8200),
-                          dict(line="line-4", state="failed", detail="boom", miner="5MinerFail", ts=8300, end_ts=8310),
-                          dict(line="line-5", state="noffer", detail="SESSION_FAILED: no live signed offer", miner="5MinerGone", ts=8400, end_ts=8401),
-                          dict(line="line-1", state="opening", escrow=0.9, ts=9000, end_ts=None, completion_tokens=None)], st, live="LIVE")
+    STATES = {"starting": ("starting", None, "STARTING"), "offers": ("reading_offers", "reading signed offers", "BETWEEN SESSIONS"),
+              "wallet": ("waiting_wallet", "another program is using this wallet; starts when it finishes (1:24)", "WAITING"),
+              "pool": ("waiting_pool", "2 eligible offers (< 3); waiting 120 s", "WAITING"), "fee": ("waiting_fee", "fee multiplier 60.0x > 50x; waiting 120 s", "WAITING"),
+              "session": ("in_session", "opened on 5MinerAb", "IN SESSION"), "between": ("between", "settled: settled", "BETWEEN SESSIONS"),
+              "dry": ("between", "dry run: would open on 5MinerAb, escrow 0.9", "DRY RUN"), "capped": ("stopped", None, "DONE"), "finished": ("stopped", None, "DONE"),
+              "stale": ("in_session", "x", "STALE"), "none": (None, None, "NO RUN STATUS")}
+    def state(self, name, mode="live", lines=8, used=132):
+        """view() of one ledger in one state: line-1 is the current line, `used` seconds into the CLI's 30:00 when it is in session; the others are
+        settled, held, failed, refused, skipped, queued."""
+        phase, text, _ = self.STATES[name]; ids = [f"line-{i}" for i in range(1, lines + 1)]
+        st = dict(phase=phase, note=text, pid=os.getpid(), started_ts=1, updated_ts=9000, line="line-1", miner="5MinerAb", escrow=0.9, cap=20, tries=3, pool=70,
+                  fee=12.3, max_fee=50, duration=1200, dry_run=int(name == "dry"), stop_reason={"capped": "cap of 4 opened sessions reached"}.get(name, "end of the job file"),
+                  model="qwen/qwen3-14b", lines=json.dumps([{"id": l, "guard": "too big" if l == "line-7" else None} for l in ids]))
+        atts = [dict(line="line-2", ts=8000, end_ts=8048, completion_tokens=1208), dict(line="line-3", state="unknown", detail="CLI killed", ts=8100, end_ts=8200),
+                dict(line="line-4", state="failed", detail="boom", miner="5MinerFail", ts=8300, end_ts=8310),
+                dict(line="line-5", state="noffer", detail="SESSION_FAILED: no live signed offer", miner="5MinerGone", ts=8400, end_ts=8401)]
+        if name in ("session", "stale"): atts.append(dict(line="line-1", state="opening", escrow=0.9, ts=9000, end_ts=None, completion_tokens=None))
+        if name in ("between", "finished"): atts.append(dict(line="line-1", escrow=0.9, ts=9000, end_ts=9100))
+        live = {"capped": "DONE", "finished": "DONE", "stale": "STALE", "none": None}.get(name, "LIVE")
+        snap = self.snap([] if name in ("starting", "dry") else atts, None if name == "none" else st, live=live)
         return self.f.view(dict(snap, now=9000 + used), mode)
+    def session(self, used=132, mode="live", lines=8): return self.state("session", mode, lines, used)
     def text(self, v, w=112, h=None): return ["".join(t for t, _ in ps) for ps in self.f.screen(v, w, h)]
-    def test_session_screen_shows_every_field_of_the_view(self):
-        for mode, badge in (("live", "PAID RUN"), ("watch", "READ-ONLY: SPENDS NOTHING")):
-            v = self.session(mode=mode); out = "\n".join(self.text(v)); squeezed = " ".join(out.split())
-            self.assertIn(" IN SESSION ", out); self.assertIn(badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch")
-            want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"])]
-            want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [t for _, _, t in v["log"]] + [x for m in v["miners"] for x in m]
-            want += ["".join(t for t, _ in ps) for ps, _ in v["info"]]
-            for r in v["rows"]: want += [f"{r['line']} {'□' if r['state'] in ('not run', 'refused', 'skipped') else '■'} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
-            for x in want: self.assertIn(" ".join(x.split()), squeezed)
-            self.assertRegex(out, r"line-1 +" + self.f.clock(9000) + r" +2:12 / 30:00 +5MinerAb +0\.9 FLOP +1/3")
-        done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", cap=2, tries=3)))
-        self.assertNotIn("IN SESSION", "\n".join(self.text(done)))      # any other state keeps the run summary's layout
-        self.assertIn("── LINES ─", "\n".join(self.text(done)))
-    def test_session_screen_fits_the_terminal(self):
-        for mode in ("live", "watch"):
-            for lines in (1, 8, 60):
-                v = self.session(mode=mode, lines=lines)
+    def test_every_state_shows_every_field_of_the_view(self):
+        for name, (_, _, title) in self.STATES.items():
+            for mode, badge in (("live", "PAID RUN"), ("watch", "READ-ONLY: SPENDS NOTHING")):
+                v = self.state(name, mode); out = "\n".join(self.text(v)); squeezed = " ".join(out.split())
+                self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry")
+                self.assertIn(f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
+                want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())]
+                want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [t for _, _, t in v["log"]] + [x for m in v["miners"] for x in m]
+                want += ["".join(t for t, _ in ps) for ps, _ in v["info"]]
+                for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
+                for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
+                self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
+        for name, sentence in (("wallet", "starts when it finishes (1:24)"), ("capped", "│   cap of 4 opened sessions reached (" + self.f.clock(9000) + ")"),
+                               ("stale", "│   the run (pid "), ("between", "│   settled: settled "), ("starting", "│   starting ")):
+            self.assertIn(sentence, "\n".join(self.text(self.state(name))))
+        self.assertRegex("\n".join(self.text(self.state("capped"))), r"│   SETTLED +HELD +FAILED +REFUSED +SKIPPED +QUEUED +│\n│   1 +1 +1 +1 +1 +3 +│")
+    def test_every_state_fits_the_terminal(self):
+        for name, (_, _, title) in self.STATES.items():
+            for mode, lines in (("live", 1), ("live", 8), ("watch", 60)):
+                v = self.state(name, mode, lines)
                 for w in (60, 61, 72, 80, 100, 112, 160, 200):
                     for h in (16, 20, 23, 30, 40, 52, 60, None):
-                        s = self.text(v, w, h); W = min(w, 132); at = (mode, lines, w, h); text = "\n".join(s)
+                        s = self.text(v, w, h); W = min(w, 132); at = (name, mode, lines, w, h); text = "\n".join(s)
                         if h: self.assertLessEqual(len(s), h, at)
                         self.assertLessEqual(max(map(len, s)), W, at)
                         for l in s:
                             if l[:1] in tuple("│╭╰├"): self.assertEqual((len(l), l[-1]), (W, dict(zip("│╭╰├", "│╮╯┤"))[l[0]]), at)
-                        for must in (v["badge"][0], "■ in session", "■ HELD", "line-1", "line-3", "LIVE (pid ok)", "line-1 in session on 5MinerAb"):
-                            self.assertIn(must, text, at)
-                        p = self.f.plain(v, w + 1, h, color=True); self.assertTrue("".join(p).isascii()); self.assertLessEqual(len(p), len(s), at)
+                        musts = [v["badge"][0], self.f.doing(v)[2][0][:30]]                   # the state line, whatever else goes
+                        if (h or 60) >= 23: musts.append(f" {title} ")
+                        if any(r["state"] == "HELD" for r in v["rows"]): musts += ["■ HELD", "line-3", "HELD: ", " FLOP at risk: check ", "resolve"]
+                        if name == "wallet": musts.append("(1:24)")
+                        for must in musts: self.assertIn(must, text, at)
+                        self.assertEqual("IN SESSION" in text, name == "session" and (h or 60) >= 23, at) if h != 20 else None
+                        p = self.f.plain(v, w + 1, h, color=True); self.assertTrue("".join(p).isascii()); self.assertLessEqual(len(p), h or len(s), at)
+    def test_panels_keep_their_place_between_sessions(self):
+        frame = lambda s: [(i, l[:1]) for i, l in enumerate(s) if l[:1] in tuple("╭╰├") or l.startswith("──")]; heads = lambda s: [(i, l) for i, l in enumerate(s) if "MINER  " in l and "LINE" in l]
+        for lines in (6, 8, 60):
+            for w in (60, 80, 100, 112, 200):
+                for h in (16, 23, 30, 40, 52, 60):
+                    a = self.text(self.state("session", lines=lines), w, h)
+                    for name in ("between", "offers", "wallet", "pool", "fee"):
+                        b = self.text(self.state(name, lines=lines), w, h); at = (name, lines, w, h)
+                        self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
+    def test_session_card_columns(self):
+        order = ["LINE", "OPENED", "MINER", "TRY", "ESCROW CAP", "CLI TIME LIMIT"]; values = ["line-1", self.f.clock(9000), "5MinerAb", "1/3", "0.9 FLOP", "2:12 / 30:00"]
+        for name, vals in (("session", values), ("wallet", ["line-1", "–", "–", "0/3", "–", "–"]), ("between", ["–"] * 6)):
+            v = self.state(name)
+            for s, side in ((self.text(v), "│"), (self.f.plain(v, 113), "|")):
+                i = next(i for i, l in enumerate(s) if "CLI TIME LIMIT" in l); label, value = s[i], s[i + 1]
+                self.assertEqual(re.split(r"\s{3,}", label.strip(side + " ")), order); self.assertEqual(re.split(r"\s{3,}", value.strip(side + " ")), [x.replace("–", "–" if side == "│" else "-") for x in vals])
+                self.assertTrue(label.endswith("CLI TIME LIMIT   " + side))                       # in line with the percentage below
+                if name == "session": self.assertTrue(next(l for l in s if "TIME USED" in l).endswith("7%   " + side))
+        for w, gone in ((60, []), (54, ["OPENED"]), (46, ["OPENED", "TRY"])):                     # the last to go: line, miner, escrow cap, time limit
+            label = next(l for l in self.text(self.session(), w) if "CLI TIME LIMIT" in l); self.assertEqual([k for k in order if k not in label], gone)
+        styles = [ps for ps in self.f.screen(self.session(), 112) if any(t == "2:12" for t, _ in ps) and any(" / 30:00" in t for t, _ in ps)][0]
+        self.assertEqual([st for t, st in styles if t.strip() and t[0] != "│"], ["b", "b", "b", "b", "b", "grey", "b", "grey"])
     def test_time_tiles(self):
         bar = lambda v, w: next((l for l in self.text(v, w) if "TIME USED" in l), None)
         for w in (60, 80, 112, 200):
@@ -486,7 +526,7 @@ class V(unittest.TestCase):
                 self.assertIn("#" * full + "." * (n - full) + "  " + pct, "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
             v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]
             text = "\n".join(self.text(v, w)); self.assertIsNone(bar(v, w)); self.assertNotIn("CLI TIME LIMIT", text)           # no limit: no bar, none made up
-            self.assertRegex(text, r"line-1 +" + self.f.clock(9000) + r" +2:12 +5MinerAb")
+            self.assertRegex(text, r"5MinerAb .*0\.9 FLOP +2:12 +│"); self.assertIn(" TOOK ", text)
     def test_one_tile_helper_for_lines_and_time(self):
         f = self.f; self.assertEqual(f.tiles(["settled", "in session", "not run"], 3), f.tiles(["used", "current", "left"], 3))
         self.assertEqual(f.tiles(["settled", "not run"], 4), [("■", ""), ("■", ""), ("□", "tile"), ("□", "tile")]); self.assertEqual(f.tiles([], 0), [])
@@ -499,12 +539,12 @@ class V(unittest.TestCase):
             for w in (60, 72, 80, 100, 112, 160, 200):
                 for h in (16, 23, 40, 60, None):
                     s = self.text(v, w, h); text = "\n".join(s); at = (count, w, h)
-                    self.assertLessEqual(max(map(len, s)), min(w, 132), at); self.assertNotRegex(re.sub(r"(?m)^not run ", "", text), "not run", at)
+                    self.assertLessEqual(max(map(len, s)), min(w, 132), at); self.assertNotRegex(re.sub(r"(?m)^│ +not run ", "", text), "not run", at)
                     for out in (text, "\n".join(self.f.plain(v, w + 1, h))):
-                        if v is done: self.assertRegex(out, r"\nc +queued +0/3 ", at)                    # the state column, not cut off
-                        if w >= 112 and h != 16: self.assertIn(count, out, at)
-        self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 "); self.assertIn("□ queued", "\n".join(self.text(done, 160)))     # and the legend
-        self.assertRegex("\n".join(self.text(done)), r"\nnot run +queued +0/3 ")                            # a line's own id is never reworded
+                        if v is done: self.assertRegex(out, r"c +\S queued +0/3 ", at)                    # the state column, not cut off
+                        if w >= 112: self.assertIn(count, out, at)
+        self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 "); self.assertIn("QUEUED", "\n".join(self.text(done)))     # and the final card
+        self.assertRegex("\n".join(self.text(done)), r"not run +□ queued +0/3 ")                            # a line's own id is never reworded
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}
@@ -513,12 +553,13 @@ class V(unittest.TestCase):
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
             self.assertLessEqual(set(self.f.SGR), set(floponce_ui.STYLE))
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
-    def test_rich_draws_the_session_screen(self):
+    def test_rich_draws_every_state(self):
         from rich.console import Console
         sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-        for w, h in ((60, 16), (80, 23), (112, 52), (200, 60)):
-            lines = self.f.screen(self.session(), w, h); c = Console(file=io.StringIO(), width=w + 1, color_system=None); c.print(floponce_ui.render(lines))
-            self.assertEqual([l.rstrip() for l in c.file.getvalue().splitlines()], ["".join(t for t, _ in ps).rstrip() for ps in lines])
+        for name in self.STATES:
+            for w, h in ((60, 16), (80, 23), (112, 52), (200, 60)):
+                lines = self.f.screen(self.state(name), w, h); c = Console(file=io.StringIO(), width=w + 1, color_system=None); c.print(floponce_ui.render(lines))
+                self.assertEqual([l.rstrip() for l in c.file.getvalue().splitlines()], ["".join(t for t, _ in ps).rstrip() for ps in lines], (name, w, h))
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
     def test_rich_renderer(self):
         from rich.console import Console

@@ -132,33 +132,32 @@ python3 floponce.py                            # bare, in a terminal, with an ex
   `TERM=dumb` are respected.
 
 The built-in renderer during a session, on a test ledger (fake miners). With Rich it has colour, line-drawing boxes, `■` and
-`□` tiles and the block-letter name. Between sessions and after the run, the same data is shown as a run summary without the
-session box:
+`□` tiles and the block-letter name. Every state has this layout, and the panels keep their place from session to session:
 
 ```
 floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
 ----------------------------------------------------------------------------------------------------
 
-SETTLED MAX                    CAP                             POOL                            FEE
-3.0 FLOP                       4/20 opened                     75 eligible                     12.3x
+SETTLED MAX                   CAP                              POOL                           FEE
+3.0 FLOP                      4/20 opened                      75 eligible                    12.3x
 
 +-  IN SESSION  -----------------------------------------------------------------------------------+
-|   LINE              OPENED          CLI TIME LIMIT        MINER           MAX FLOP         TRY   |
-|   issue-3747        11:33:43        2:13 / 30:00          5Miner4F        1.0 FLOP         1/3   |
+|   LINE             OPENED          MINER           TRY        ESCROW CAP        CLI TIME LIMIT   |
+|   issue-3747       11:33:43        5Miner4F        1/3        1.0 FLOP          2:13 / 30:00     |
 |   TIME USED: ######.......................................................................  7%   |
 +--------------------------------------------------------------------------------------------------+
 
 +--------------------------------------------------------------------------------------------------+
-|   LINE         STATE           TRY    MINER      MAX FLOP    TOOK    TOKENS    NOTE              |
+|   LINE       STATE        TRY MINER    MAX FLOP TOOK  TOKENS NOTE                                |
 +--------------------------------------------------------------------------------------------------+
-|   issue-3747   # in session    1/3    5Miner4F   1.0 FLOP    2:13         -    not settled yet   |
-|   issue-3746   # settled       1/3    5Miner1b   1.0 FLOP    3:00       655    reply accepted    |
-|   issue-3745   # settled       1/3    5Miner3d   1.0 FLOP    3:10       702    reply accepted    |
-|   issue-3744   # settled       1/3    5Miner0a   1.0 FLOP    3:20       812    reply accepted    |
-|   issue-3748   . queued        0/3    -          -           -            -    -                 |
-|   ... 2 more lines                                                                               |
+|   issue-3747 # in session 1/3 5Miner4F 1.0 FLOP 2:13       - not settled yet                     |
+|   issue-3746 # settled    1/3 5Miner1b 1.0 FLOP 3:00     655 reply accepted                      |
+|   issue-3745 # settled    1/3 5Miner3d 1.0 FLOP 3:10     702 reply accepted                      |
+|   issue-3744 # settled    1/3 5Miner0a 1.0 FLOP 3:20     812 reply accepted                      |
+|   ... 3 more lines                                                                               |
 +--------------------------------------------------------------------------------------------------+
-|   LINES  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 queued          |
+|   LINES  ####...   3 of 7 runnable lines finished                                                |
+|   3 settled, 1 in session, 3 queued                                                              |
 +--------------------------------------------------------------------------------------------------+
 
 -- RECENT MINERS  one session at a time, not parallel lanes ----------------------------------------
@@ -190,19 +189,22 @@ What the labels mean:
   cost less. The chain has the real figures.
 - **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
-- **`INFO`** says what the run is doing now: reading offers, waiting (for fees, offers or the wallet), in session, or why
-  it stopped.
+- **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
+  `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
+  appear only while a session runs. After the run it shows how many lines ended in each state. `INFO` has the same state line.
 - **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
   session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
   + 600 s), not progress. `#` is the time used so far, `.` the time left.
 - **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` queued or refused.
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
+- **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
+  wallet's channels, then `resolve` each line.
 - **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 113 columns and, during a session, 58 rows (36 for the run summary). A smaller terminal gets
-  a tighter one: a narrow one leaves out the TOKENS and TOOK columns, and a very short one the session box.
+- The full layout needs about 113 columns and 60 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
+  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG and, last, the first card.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
 
