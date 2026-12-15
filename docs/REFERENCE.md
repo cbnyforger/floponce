@@ -149,7 +149,8 @@ What the labels mean:
 - **`SETTLED MAX`**: the escrow caps of the settled sessions, added up (the offer minimum, not a receipt). A session can
   cost less. The chain has the real figures.
 - **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
-- **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
+- **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check. `INFO` names the multiplier above
+  which the run waits (`--max-fee-multiplier`).
 - **`MODEL` and `DB`**: the model the run buys, and the file name of its ledger.
 - **The table** has the lines in the order of the job file: what is finished, the line in session, then what is `queued`.
   When they don't all fit, it keeps the current line in sight and says how many are hidden above and below it.

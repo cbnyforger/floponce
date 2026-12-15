@@ -791,7 +791,7 @@ class V(unittest.TestCase):
                 if name in ("wallet", "pool", "fee"): self.assertEqual(out.count(self.STATES[name][1].split(" (1:24)")[0]), 1, at); self.assertFalse(any("waiting 120 s" in l for l in status), at)     # the table says it
                 self.assertEqual(any(l.startswith("• last event ") for l in status), name != "capped", at); self.assertTrue(all(re.match(r"[●•] ", l) for l in status), at)
                 want = ["• SETTLED MAX is the offer minimum, not a receipt", "• CAP counts failed and held lines"]
-                if alive and name != "dry": want += ["• one step: open + serve + settle; no progress until the CLI exits", "• a line in session stays HELD until resolve"]
+                if alive and name != "dry": want += ["• FEE waits while the multiplier is above 50x", "• one step: open + serve + settle; no progress until the CLI exits", "• a line in session stays HELD until resolve"]
                 self.assertEqual(info, want, at); self.assertEqual(out.count("no progress until the CLI exits"), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), {"dry": 0, "starting": 1}.get(name, 1 + alive), at)
         done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", stop_reason="end of the job file", cap=2, tries=3, updated_ts=190)))
         self.assertEqual("\n".join(self.text(done)).count(self.f.clock(190)), 1)                       # DONE has the time of the last event

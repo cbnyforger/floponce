@@ -599,7 +599,7 @@ def view(s, mode="watch", keys=None):
                       ("POOL", str(rs["pool"]) if rs.get("pool") is not None else "–", "eligible", False),
                       ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
-             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[])
+             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf)
     if alive and phase == "in_session":
         op = [x for x in by.get(cur, []) if x["state"] == "opening"]
         now_ = (f"{scrub(cur)} in session on {scrub(rs.get('miner'))}: {mmss(t_now - op[-1]['ts'] if op else 0)} of "
@@ -811,6 +811,7 @@ def screen(v, width, height=None, art=True, links=False):
         facts.remove(skips); more = [((risk or "outcome unknown: ") + "check the wallet's channels", "amber")]; long = skips + [("  ·  ", "dot")] + more
         held = [long] if size(long) + 2 <= W else [skips, more]
     fixed = [ps for ps, standing in v["info"] if standing]
+    if alive and not dry and v["max_fee"]: fixed.insert(-1, [(f"FEE waits while the multiplier is above {v['max_fee']:g}x", "grey")])
     if alive and not dry: fixed.insert(-1, [("one step: open + serve + settle; no progress until the CLI exits", "grey")])
     def state(has):                                        # (under() adds the row that a wait doesn't need here, so the panels keep their size)
         return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("INFO")) + news + counts * has("counts") + held + facts * has("facts")]
