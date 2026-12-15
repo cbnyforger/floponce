@@ -308,6 +308,7 @@ def cmd_run(a):
     except BaseException as e:
         st["stop"] = ("interrupted (Ctrl-C)" if isinstance(e, KeyboardInterrupt) else f"stopped by {type(e).__name__}") + \
                      (f"; {st['line']} is HELD until resolve" if st["line"] else "")
+        if isinstance(e, KeyboardInterrupt): raise KeyboardInterrupt(st["stop"] + ("" if st["line"] else "; nothing was in session")) from None
         raise
     finally:
         note(c, phase="stopped", stop_reason=st["stop"])
@@ -700,4 +701,6 @@ def main():
     {"run": cmd_run, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
 
 if __name__ == "__main__":
-    main()
+    try: main()
+    except KeyboardInterrupt as e:                         # a normal way to stop: one line, no traceback
+        print(f"floponce: {e or 'interrupted (Ctrl-C)'}", file=sys.stderr); sys.exit(130)

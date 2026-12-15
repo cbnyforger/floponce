@@ -188,7 +188,8 @@ class T(unittest.TestCase):
     def test_ctrl_c_holds_the_line_and_records_the_stop(self):
         import signal
         p = self.start_sleeping_run(); p.send_signal(signal.SIGINT); out, err = p.communicate(timeout=20)
-        self.assertNotEqual(p.returncode, 0); self.assertIn("KeyboardInterrupt", err)
+        self.assertEqual(p.returncode, 130); self.assertNotIn("Traceback", err)
+        self.assertIn("floponce: interrupted (Ctrl-C); l0 is HELD until resolve", err)
         s = self.status_row(); self.assertEqual(s["phase"], "stopped"); self.assertEqual(s["stop_reason"], "interrupted (Ctrl-C); l0 is HELD until resolve")
         self.assertEqual(self.states(), [("l0", "opening")])          # held, not failed: a new run won't reopen it
     def test_kill_leaves_the_status_unstopped(self):
@@ -270,7 +271,7 @@ class T(unittest.TestCase):
         for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
             self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
             rc, out = self.live_run("sleep", *extra, keys=b"\x03", when=self.in_session)
-            self.assertNotEqual(rc, 0); self.assertIn("KeyboardInterrupt", out); self.assertRegex(out, r"DONE\s+interrupted \(Ctrl-C\); l0 is HELD until resolve")
+            self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertRegex(out, r"DONE\s+interrupted \(Ctrl-C\); l0 is HELD until resolve")
             self.assertEqual(self.states(), [("l0", "opening")]); self.assertEqual(self.status_row()["phase"], "stopped")
 
     # ---------- `run` prints exactly what floponce 0.1 printed (unattended jobs parse it) ----------
