@@ -82,6 +82,14 @@ class T(unittest.TestCase):
         with open(self.jobs, "w") as f: f.write(json.dumps({"id": "a1", "key": "gh:x#2", "prompt": "Summarise: " + "text " * 100}) + "\n")
         self.run_tool("fail", "--registry", reg, "--tries", "1")
         self.assertEqual(sqlite3.connect(reg).execute("SELECT count(*) FROM work").fetchone()[0], 0)
+    def test_registry_frees_key_when_the_open_is_not_recorded(self):
+        reg = os.path.join(self.d, "work.db")
+        with open(self.jobs, "w") as f: f.write(json.dumps({"id": "a1", "key": "gh:x#3", "prompt": "Summarise: " + "text " * 100}) + "\n")
+        self.run_tool("ok", "--cap", "0")                            # creates the ledger
+        c = sqlite3.connect(self.db); c.execute("CREATE TRIGGER boom BEFORE INSERT ON attempts BEGIN SELECT RAISE(ABORT, 'disk full'); END"); c.close()
+        out = self.run_tool("ok", "--registry", reg)
+        self.assertNotEqual(out.returncode, 0); self.assertIn("disk full", out.stderr); self.assertEqual(self.calls(), [])
+        self.assertEqual(sqlite3.connect(reg).execute("SELECT count(*) FROM work").fetchone()[0], 0)   # nothing paid: key free again
     def test_cap(self):
         self.run_tool("ok", "--cap", "2"); self.assertEqual(len(self.calls()), 2)
     def test_guard_blocks_prefill_heavy(self):

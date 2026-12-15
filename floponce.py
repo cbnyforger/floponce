@@ -198,11 +198,18 @@ def cmd_run(a):
             c.execute("BEGIN IMMEDIATE")                       # re-check and record the open in one transaction
             if line_state(c, j["id"])[0] != "open" or opened() >= a.cap or per_miner(o["miner"]) >= a.per_miner:
                 c.execute("ROLLBACK"); continue
-            if reg is not None and j.get("key") and not claim(reg, j["key"], j["id"]):
+            claimed = reg is not None and j.get("key")
+            if claimed and not claim(reg, j["key"], j["id"]):
                 c.execute("ROLLBACK"); log(f"{j['id']}: work key {j['key']} already claimed in the registry: skipped"); break
-            aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars) VALUES(?,?,?,?,?,?,?,?)",
-                            (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"], "opening", len(j["prompt"]))).lastrowid
-            c.execute("COMMIT")
+            try:
+                aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars) VALUES(?,?,?,?,?,?,?,?)",
+                                (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"], "opening", len(j["prompt"]))).lastrowid
+                c.execute("COMMIT")
+            except BaseException:                              # no session was started: undo, and free the key this run just claimed
+                try: c.execute("ROLLBACK")
+                except sqlite3.Error: pass
+                if claimed: settle_key(reg, j["key"], "failed")
+                raise
             log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP")
             r = run_session(a, o, j["prompt"], mt)
             c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=? WHERE id=?",
