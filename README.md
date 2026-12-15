@@ -113,41 +113,16 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 
 ## Watch a run
 
-`start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only reads the
-ledger and never spends. This is the top of a `run --live` view during a session, on a test
-ledger with made-up miners. `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
+`start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only
+reads the ledger and never spends.
 
-```
-floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
+<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal. At the top: the floponce logo, a PAID RUN badge, the model, the ledger and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers and a fee multiplier of 12.3x. An IN SESSION card shows line-1 with its miner, try 1 of 3, an escrow cap of 0.9 FLOP, and 2:12 of the 30:00 time limit used. A table below it lists line-1 in session and two settled lines with their tokens; 3 of 8 lines are finished. At the bottom: what the run is doing now, and ctrl-c to stop it." width="100%"></p>
 
-----------------------------------------------------------------------------------------------------
+This is a paid run during a session, with made-up data; `watch` shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
-SETTLED MAX                   CAP                              POOL                           FEE
-3.0 FLOP                      4/20 opened                      75 eligible                    12.3x
-
-+-  IN SESSION  -----------------------------------------------------------------------------------+
-|   LINE             OPENED          MINER           TRY        ESCROW CAP        CLI TIME LIMIT   |
-|   issue-3747       11:33:43        5Miner4F        1/3        1.0 FLOP          2:13 / 30:00     |
-|   TIME USED: # # # . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .  7%   |
-+--------------------------------------------------------------------------------------------------+
-
-+--------------------------------------------------------------------------------------------------+
-|   LINE       STATE        TRY MINER    MAX FLOP TOOK  TOKENS NOTE                                |
-+--------------------------------------------------------------------------------------------------+
-|   issue-3747 # in session 1/3 5Miner4F 1.0 FLOP 2:13       - not settled yet                     |
-|   issue-3746 # settled    1/3 5Miner1b 1.0 FLOP 3:00     655 reply accepted                      |
-|   issue-3745 # settled    1/3 5Miner3d 1.0 FLOP 3:10     702 reply accepted                      |
-|   issue-3744 # settled    1/3 5Miner0a 1.0 FLOP 3:20     812 reply accepted                      |
-|   ... 3 more lines                                                                               |
-+--------------------------------------------------------------------------------------------------+
-|   LINES  # # # # . . .   3 of 7 runnable lines finished                                          |
-|   3 settled, 1 in session, 3 queued                                                              |
-+--------------------------------------------------------------------------------------------------+
-```
-
-For colour, the logo and the icons, run `pip install rich`. If your terminal changes the look, see [Colours, fonts and
-icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies, channels or wallet details, so a
-screenshot is safe to share.
+For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
+[Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies, channels or wallet
+details, so a screenshot is safe to share.
 
 ## More
 

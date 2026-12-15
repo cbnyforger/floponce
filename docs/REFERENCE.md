@@ -141,8 +141,8 @@ What the labels mean:
   the state, with the time it has lasted, is in `INFO`.
 - **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
   session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
-  + 600 s), not progress. `#` is the time used so far, `.` the time left.
-- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` queued or refused.
+  + 600 s), not progress. `■` is the time used so far, `□` the time left (without Rich: `#` and `.`).
+- **`LINES`**: one tile per line of the job file (at most 40): `■` finished or in session, `□` queued or refused.
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
 - **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
   wallet's channels, then `resolve` each line.
