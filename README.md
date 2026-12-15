@@ -11,7 +11,7 @@ product.
 ## Why we built it
 
 The official CLI runs one paid session at a time. It doesn't keep track of which of your prompts are already paid. With
-five prompts you can do that by hand. With fifty, or in a job that runs unattended, one crash or one careless retry can
+5 prompts you can do that by hand. With 50, or in a job that runs unattended, one crash or one careless retry can
 buy the same answer twice.
 
 floponce adds that missing memory. It writes every session to a local ledger *before* opening it, so after a crash, a
