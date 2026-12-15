@@ -49,6 +49,10 @@ elif mode == "sleep": import time; time.sleep(60)
 elif mode == "nooffer": print("no live signed offer matches"); sys.exit(5)
 elif mode == "unknown": print(json.dumps({"error": "timeout", "channel": "0x123"})); sys.exit(1)
 elif mode == "fail": print(json.dumps({"error": "boom"})); sys.exit(1)
+elif mode == "errchannel": print(json.dumps({"ok": False, "code": "SESSION_FAILED", "message": "direct session failed; on-chain recovery failed",
+                                             "channel": "0x" + "9" * 64}, indent=2), file=sys.stderr); sys.exit(1)      # how the real CLI reports it
+elif mode == "errtext": print("warning: {odd\nfatal: recovery failed (channel 0x" + "8" * 64 + ")", file=sys.stderr); sys.exit(1)
+elif mode == "errnooffer": print(json.dumps({"ok": False, "message": "no live signed offer matches the miner"}, indent=2), file=sys.stderr); sys.exit(1)
 elif mode == "fee": print(json.dumps({"ok": False, "code": "SESSION_FAILED", "message": "direct session open refused: chain fee multiplier 84.5"})); sys.exit(1)
 '''
 
@@ -78,6 +82,13 @@ class T(unittest.TestCase):
         self.run_tool("unknown"); self.run_tool("ok")
         self.assertEqual(len(self.calls()), 3)                       # held lines are never reopened
         self.assertTrue(all(s == "unknown" for _, s in self.states()))
+    def test_a_channel_named_on_stderr_is_held_not_retried(self):
+        for mode, digit in (("errchannel", "9"), ("errtext", "8")):
+            [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm", self.log) if os.path.exists(f)]; self.one_line()
+            self.run_tool(mode, "--tries", "3"); self.run_tool("ok"); self.assertEqual(len(self.calls()), 1, mode)      # never opened again
+            self.assertEqual(sqlite3.connect(self.db).execute("SELECT state, channel FROM attempts").fetchall(), [("unknown", "0x" + digit * 64)])
+        [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]; self.run_tool("errnooffer", "--max-misses", "1")
+        self.assertEqual(sqlite3.connect(self.db).execute("SELECT state, detail FROM attempts").fetchone(), ("noffer", "no live signed offer matches the miner"))
     def test_fail_retries_on_other_miners(self):
         self.run_tool("fail", "--tries", "3")
         per = {}

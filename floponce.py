@@ -145,11 +145,15 @@ def run_session(a, o, prompt, max_tokens):
     except subprocess.TimeoutExpired as e:
         return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (killed): check the wallet's channels")
     j = {}
-    m = re.search(r"(?ms)^\{.*\}", p.stdout or "")
-    if m:
-        try: j = json.loads(m.group(0))
-        except Exception: pass
+    for text in (p.stdout, p.stderr):                      # the CLI prints a result on stdout, but an error on stderr
+        m = re.search(r"(?ms)^\{.*\}", text or "")
+        if m and not j:
+            try: j = json.loads(m.group(0))
+            except Exception: pass
+        if not isinstance(j, dict): j = {}
     ch = j.get("channel")
+    if not ch:                                             # unreadable JSON that still names a channel: one may be open
+        m = re.search(r"(?i)channel(?:Id)?\W{1,5}(0x[0-9a-f]{64})\b", out); ch = m.group(1) if m else None
     if j.get("settle_tx") or (rc == 0 and j.get("reply") is not None and ch):
         extra = {k: j.get(k) for k in ("completion_tokens", "finish_reason", "cooperative", "verified_turns")}
         extra = {k: v if isinstance(v, (int, float, str)) else None for k, v in extra.items()}   # scalars only (a bool is an int)
