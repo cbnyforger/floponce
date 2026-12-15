@@ -124,7 +124,7 @@ SETTLED MAX                   CAP                              POOL             
 +-  IN SESSION  -----------------------------------------------------------------------------------+
 |   LINE             OPENED          MINER           TRY        ESCROW CAP        CLI TIME LIMIT   |
 |   issue-3747       11:33:43        5Miner4F        1/3        1.0 FLOP          2:13 / 30:00     |
-|   TIME USED: ######.......................................................................  7%   |
+|   TIME USED: # # # . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .  7%   |
 +--------------------------------------------------------------------------------------------------+
 
 +--------------------------------------------------------------------------------------------------+
@@ -136,13 +136,14 @@ SETTLED MAX                   CAP                              POOL             
 |   issue-3744 # settled    1/3 5Miner0a 1.0 FLOP 3:20     812 reply accepted                      |
 |   ... 3 more lines                                                                               |
 +--------------------------------------------------------------------------------------------------+
-|   LINES  ####...   3 of 7 runnable lines finished                                                |
+|   LINES  # # # # . . .   3 of 7 runnable lines finished                                          |
 |   3 settled, 1 in session, 3 queued                                                              |
 +--------------------------------------------------------------------------------------------------+
 ```
 
-For colour, run `pip install rich`. The view never shows replies, channels or wallet details, so a screenshot is safe to
-share.
+For colour, the logo and the icons, run `pip install rich`. If your terminal changes the look, see [Colours, fonts and
+icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies, channels or wallet details, so a
+screenshot is safe to share.
 
 ## More
 

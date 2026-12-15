@@ -6,7 +6,7 @@ The details behind the [README](../README.md). `python3 floponce.py run --help` 
 - [Job file fields](#job-file-fields)
 - [Work keys: one list of paid work for several tools](#work-keys-one-list-of-paid-work-for-several-tools)
 - [Sharing a wallet, and the public indexers](#sharing-a-wallet-and-the-public-indexers)
-- [The live view](#the-live-view)
+- [The live view](#the-live-view), and its [colours, fonts and icons](#colours-fonts-and-icons)
 - [A `floponce` command](#a-floponce-command)
 
 ## What a run does
@@ -114,10 +114,24 @@ What the labels mean:
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 113 columns and 60 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
-  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG and, last, the first card.
+- The full layout needs about 117 columns and 65 rows. A smaller terminal gets a tighter one: a narrow one leaves out the
+  TOKENS and TOOK columns, and a short one the spacing, the notes, RECENT MINERS, LOG, the logo and, last, the first card.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
+
+### Colours, fonts and icons
+
+With Rich the view has its own dark background and palette, so it looks the same in a light and a dark terminal. These
+terminal settings can still change it:
+
+- **VS Code and Cursor** raise the contrast of dark colours, which turns the outlined tiles and the dots grey. Set
+  `"terminal.integrated.minimumContrastRatio": 1` (the default is 4.5).
+- **iTerm2**: Settings > Profiles > Colors > Minimum contrast, at 0.
+- **Colours look rough**: the terminal says it has only 256 or 16 colours. Check `echo $COLORTERM`: it should print
+  `truecolor`. ssh and tmux often drop it; the macOS Terminal app may not support it.
+- **Font**: the design uses JetBrains Mono. Any monospace font works; the size of the tiles and icons depends on it.
+- **Icons**: `FLOPONCE_ICONS=nerd` uses the design's own shapes and needs a Nerd Font in the terminal.
+  `FLOPONCE_ICONS=none` leaves them out.
 
 ## A `floponce` command
 

@@ -1,5 +1,5 @@
 """Offline tests: a fake CLI and a fake indexer, no wallet, no network. Run: python3 -m unittest discover tests"""
-import hashlib, http.server, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import hashlib, http.server, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.environ.get("FLOPONCE_TOOL") or os.path.join(HERE, "..", "floponce.py")
@@ -275,7 +275,7 @@ class T(unittest.TestCase):
         finally: p.kill(); p.communicate(timeout=20)
         self.assertIn("LIVE (pid ok)", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
-        self.assertIn(" IN SESSION ", out); self.assertRegex(out, r"TIME USED: [#.]+  0%"); self.assertIn(" / 30:00 ", out)
+        self.assertIn(" IN SESSION ", out); self.assertRegex(out, r"TIME USED: # (\. )+ +0%"); self.assertIn(" / 30:00 ", out)
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -488,9 +488,10 @@ class V(unittest.TestCase):
                 self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry")
                 self.assertIn(f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
                 want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())]
-                want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [t for _, _, t in v["log"]] + [x for m in v["miners"] for x in m]
+                want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [x for m in v["miners"] for x in m]
+                want += [w for _, _, t in v["log"] for w in re.split(r"[:,] ", t, maxsplit=0 if ": " in t else 1)]          # the same words, with the designer's signs
                 want += [self.f.said("".join(t for t, _ in ps)) for ps, _ in v["info"]]
-                for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
+                for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
                 for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
         for name, sentence in (("wallet", "starts when it finishes (1:24)"), ("capped", "│   cap of 4 opened sessions reached (" + self.f.clock(9000) + ")"),
@@ -545,20 +546,19 @@ class V(unittest.TestCase):
     def test_time_tiles(self):
         bar = lambda v, w: next((l for l in self.text(v, w) if "TIME USED" in l), None)
         for w in (60, 80, 112, 200):
-            n = None
             for used, pct in ((0, "0%"), (132, "7%"), (900, "50%"), (1799, "99%"), (1800, "100%"), (1860, "103%")):
-                l = bar(self.session(used), w); row = re.search("[■□]+", l).group(); full = row.count("■")
-                self.assertEqual(len(l), min(w, 132)); self.assertRegex(l, rf"[■□]  {pct} +│$"); self.assertEqual(row, "■" * full + "□" * (len(row) - full))
-                n = len(row); self.assertEqual(full, n if used >= 1800 else n * used // 1800 + 1, (w, used))        # the tiles used, then the current one
-                styles = [st for ps in self.f.screen(self.session(used), w) if any(t == "TIME USED: " for t, _ in ps) for t, st in ps if t in "■□"]
-                self.assertEqual(styles, [""] * n if used >= 1800 else [""] * (full - 1) + ["cyan"] + ["tile"] * (n - full))
-                self.assertIn("#" * full + "." * (n - full) + "  " + pct, "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
+                l = bar(self.session(used), w); row = re.search("[■□][■□ ]*[■□]", l).group(); full = row.count("■"); n = len(row.split())
+                self.assertEqual(len(l), min(w, 132)); self.assertRegex(l, rf"[■□]  +{pct} +│$"); self.assertEqual(row, " ".join("■" * full + "□" * (n - full)))
+                self.assertEqual(full, n if used >= 1800 else n * used // 1800 + 1, (w, used))        # the tiles used, then the current one
+                styles = [st for ps in self.f.screen(self.session(used), w) if any(t == "TIME USED: " for t, _ in ps) for t, st in ps if t.strip() in ("■", "□")]
+                self.assertEqual(styles, ["white"] * n if used >= 1800 else ["white"] * (full - 1) + ["cyan"] + ["tile"] * (n - full))
+                self.assertIn(" ".join("#" * full + "." * (n - full)), "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
             v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]
             text = "\n".join(self.text(v, w)); self.assertIsNone(bar(v, w)); self.assertNotIn("CLI TIME LIMIT", text)           # no limit: no bar, none made up
             self.assertRegex(text, r"5MinerAb .*0\.9 FLOP +2:12 +│"); self.assertIn(" TOOK ", text)
     def test_one_tile_helper_for_lines_and_time(self):
         f = self.f; self.assertEqual(f.tiles(["settled", "in session", "not run"], 3), f.tiles(["used", "current", "left"], 3))
-        self.assertEqual(f.tiles(["settled", "not run"], 4), [("■", ""), ("■", ""), ("□", "tile"), ("□", "tile")]); self.assertEqual(f.tiles([], 0), [])
+        self.assertEqual(f.tiles(["settled", "not run"], 4), [("■ ", "white"), ("■ ", "white"), ("□ ", "tile"), ("□", "tile")]); self.assertEqual(f.tiles([], 0), [])
     def test_a_line_that_has_not_run_is_shown_as_queued(self):
         st = dict(phase="stopped", stop_reason="end of the job file", cap=20, tries=3, lines=json.dumps([{"id": i, "guard": None} for i in ("a", "not run", "c")]))
         done = self.f.view(self.snap([dict(line="a")], st)); live = self.session()
@@ -574,13 +574,46 @@ class V(unittest.TestCase):
                         if w >= 112: self.assertIn(count, out, at)
         self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 "); self.assertIn("QUEUED", "\n".join(self.text(done)))     # and the final card
         self.assertRegex("\n".join(self.text(done)), r"not run +□ queued +0/3 ")                            # a line's own id is never reworded
+    def test_header_icons(self):
+        import unicodedata
+        line = lambda: next(l for l in self.text(self.session()) if "qwen3-14b" in l)
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("FLOPONCE_ICONS", None); self.assertIn("▣ qwen3-14b  ·  ⛁ l.db  ·  ◷ ", line())
+            for name, icons in self.f.ICONS.items():
+                os.environ["FLOPONCE_ICONS"] = name.upper(); self.assertEqual([c for c in line() if c in "".join(self.f.ICONS.values())], list(icons))
+                self.assertEqual({c for c in icons if unicodedata.east_asian_width(c) in "WF"}, set())            # one column each
+                self.assertIn("qwen3-14b  |  l.db  |  ", "\n".join(self.f.plain(self.session(), 113)))               # the plain view has none
+            os.environ["FLOPONCE_ICONS"] = "typo"; self.assertIn("▣ qwen3-14b", line())
+    def test_the_logo_stays_while_there_is_room(self):
+        for name in self.STATES:
+            for lines in (1, 2, 8, 60):
+                for w, h in ((107, 27), (127, 27), (131, 27), (131, 39)):
+                    s = self.text(self.state(name, "watch" if name in ("none", "dry") else "live", lines), w, h); text = "\n".join(s)
+                    if w >= 112 or name not in ("none", "dry"): self.assertIn("█▀▀", text, (name, lines, w, h))
+                    self.assertIn(f" {self.STATES[name][2]} ", text)                                          # and the first card with it
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}
         self.assertLessEqual({"session", "edge", "tile", "red", "RED"}, used); self.assertLessEqual(used, set(self.f.SGR))
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-            self.assertLessEqual(set(self.f.SGR), set(floponce_ui.STYLE))
+            for style, _ in floponce_ui.STYLE.values(): self.assertEqual(set(self.f.SGR) | {""}, set(style))
+    @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
+    def test_rich_colours_per_terminal(self):
+        from rich.console import Console
+        sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
+        for system, has, has_not in (("truecolor", ["48;2;10;14;19", "38;2;233;236;241", "38;2;42;53;66"], []), ("256", ["48;5;233", "38;5;255", "38;5;237"], ["48;2;", "38;2;"]),
+                                     ("standard", ["33", "36"], ["48;", "38;", "\x1b[1;33m"]), ("truecolor", [], ["38;", "48;", ";3", "[3", "[4"])):
+            plain_ = not has; seen = []
+            for name in self.STATES:
+                for w, h in ((60, 17), (80, 24), (100, 30), (112, 40), (132, 28), (132, 66), (204, 60)):
+                    c = Console(file=io.StringIO(), width=w, height=h, color_system=system, force_terminal=True, no_color=plain_)
+                    c.print(floponce_ui.frame(lambda w_, h_: self.f.screen(self.state(name), w_ - 1, h_ - 1), c)); out = c.file.getvalue(); seen.append(out)
+                    rows = re.sub(r"\x1b\[[\d;]*m", "", out).split("\n")[:-1]; at = (system, plain_, name, w, h)
+                    self.assertLess(len(rows), h, at); self.assertEqual(len({len(r) for r in rows}), 1, at); self.assertLess(len(rows[0]), w, at)       # one even block
+                    self.assertTrue(all(r.startswith("  ") for r in rows) if w >= 100 and system != "standard" and not plain_ else any(r[0] != " " for r in rows), at)
+            for x in has: self.assertIn(x, "".join(seen), system)
+            for x in has_not: self.assertNotIn(x, "".join(seen), (system, plain_))
     @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
     def test_rich_draws_every_state(self):
         from rich.console import Console

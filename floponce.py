@@ -568,13 +568,17 @@ def mark(k):
     if k in ("not run", "next", "waiting", "refused", "skipped", "left"): return ("□", "tile" if STATE[k] == "grey" else STATE[k])
     return ("■", STATE[k].lower())
 def tiles(states, n):
-    """A row of n tiles for a list of states: the run's lines and a session's time are both drawn with it."""
-    return [mark(states[i * len(states) // n]) for i in range(n)]
+    """A row of n tiles, a space apart, for a list of states: the run's lines and a session's time are both drawn with it."""
+    ms = [mark(states[i * len(states) // n]) for i in range(n)]
+    return [(g + (" " if i < n - 1 else ""), st or "white") for i, (g, st) in enumerate(ms)]
 def time_tiles(used, limit, n):
     """n tiles: the time used, the current one, the time left. At or past the limit every tile is used."""
     k = n * used // limit
     return tiles(["used"] * n if k >= n else ["used"] * k + ["current"] + ["left"] * (n - k - 1), n)
 def size(ps): return sum(len(t) for t, _ in ps)
+# Model, ledger and clock in the header. The default characters are in the usual fonts or their fallbacks and one column wide;
+# FLOPONCE_ICONS=nerd takes the designer's shapes from a Nerd Font, and FLOPONCE_ICONS=none leaves them out.
+ICONS = {"": "▣⛁◷", "nerd": "\U000f167a\U000f1632\U000f0150", "none": ""}
 def crop(ps, w):
     """Pieces cut to w columns; a single sentence keeps the clock or the waiting time it ends with."""
     end = re.search(r" \([-\d:]+\)$", ps[0][0]) if len(ps) == 1 and size(ps) > w else None
@@ -610,7 +614,8 @@ def doing(v):
 def screen(v, width, height=None, art=True):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. At a given size each
     panel keeps its place and height from session to session. In a short terminal the spacing goes first, then the standing notes,
-    RECENT MINERS, LOG, the rules, and last the first card; never the table, what is HELD or what the run does now."""
+    RECENT MINERS, LOG, the last rule, the blank rows, the logo, and last the first card; never the table, what is HELD or what
+    the run does now."""
     W = max(40, min(width, 132)); pad = 3 if W >= 80 else 1; room = W - 2 - 2 * pad; rows = v["rows"]; none = [("–", "grey")]
     line = [("─" * W, "rule")]
     def ends(left, right): return left + [(" " * (W - size(left) - size(right)), "")] + right if size(left) + size(right) + 2 <= W else left
@@ -624,12 +629,13 @@ def screen(v, width, height=None, art=True):
 
     badge = [(f" {v['badge'][0]} ", v["badge"][1])]
     meta = [(v["model"], ""), ("  ·  ", "rule"), (v["db"], ""), ("  ·  ", "rule"), (v["clock"], "grey")]
+    for i, icon in enumerate(ICONS.get(os.environ.get("FLOPONCE_ICONS", "").lower(), ICONS[""]) if art else ""): meta.insert(3 * i, (icon + " ", "grey"))
     def head(big):
         if big and art and 32 + 3 + size(badge) + 2 + size(meta) <= W:
             art_ = [[(t, "cyan" if i in (1, 3) else "") for i, t in enumerate(r)] for r in ART]
             return [art_[0], ends(art_[1] + [("   ", "")] + badge, meta), art_[2]]
         name = [("fl", "b"), ("o", "CYAN"), ("p", "b"), ("o", "CYAN"), ("nce", "b"), ("   ", "")] + badge
-        return [ends(name, meta) if size(name) + size(meta) + 2 <= W else ends(name, meta[-1:])]
+        return [ends(name, meta) if size(name) + size(meta) + 2 <= W else ends(name, meta[-1:])]      # only the clock: always fits
     ms = [([(name, "grey")], [(val, "AMBER" if warn else "b"), (" " + unit if unit else "", "")]) for name, val, unit, warn in v["metrics"]]
     metrics = [columns([m[i] for m in ms], [max(w, size(a), size(b)) for w, (a, b) in zip((12, 14, 12, 6), ms)], W) for i in (0, 1)]
 
@@ -649,7 +655,8 @@ def screen(v, width, height=None, art=True):
     while spare and sum(wide()) + len(card) - 1 > room: card = [c for c in card if c[0] != spare[0]]; spare.pop(0)
     fields = [columns([[(k, "grey")] for k, _, _ in card], wide(), room), columns([ps for _, ps, _ in card], wide(), room)]
     if t:                                                  # time used, not progress: the CLI reports nothing until it exits
-        pct = f"{100 * t[0] // t[1]}%"; fields2 = [("TIME USED: ", "grey")] + time_tiles(*t, max(1, room - 13 - len(pct))) + [("  ", ""), (pct, "b")]
+        pct = f"{100 * t[0] // t[1]}%"; left = [("TIME USED: ", "grey")] + time_tiles(*t, max(1, (room - 12 - len(pct)) // 2))
+        fields2 = left + [(" " * (room - size(left) - len(pct)), ""), (pct, "b")]
     else: fields2 = [] if cur else [now_]                  # a session without a known limit has no bar: a limit is never made up
 
     # The table: fixed columns, so they don't move with the states and notes; a narrow one gives its room to the notes.
@@ -657,17 +664,17 @@ def screen(v, width, height=None, art=True):
     def row(r):
         off = r["state"] in ("not run", "skipped")
         return dict(line=[(r["line"], "grey" if off else "b")], state=[(mark(r["state"])[0] + " ", STATE[r["state"]].lower()), (shown(r["state"]), STATE[r["state"]])],
-                    try_=value(r["try_"]), miner=value(r["miner"]), max=flop(r["max"]), took=value(r["took"]), tokens=value(r["tokens"]), note=[(r["note"] or "–", "grey")])
+                    try_=value(r["try_"]), miner=value(r["miner"]), max=flop(r["max"]), took=value(r["took"]), tokens=value(f"{int(r['tokens']):,}" if r["tokens"].isdigit() else r["tokens"]), note=[(r["note"] or "–", "grey")])
     cells = [row(r) for r in rows]; least = dict(line=lw, state=12, try_=tw, miner=8, max=8, took=5, tokens=6)
     for drop in ((), ("tokens",), ("tokens", "took")):
         ks = [k for k in names if k not in drop]; ws = [lw if k == "line" else max([least[k]] + [size(c[k]) for c in cells]) for k in ks]
         free = room - sum(ws) - len(ks)
         if free >= 16: break
-    gap = max(1, min(4, 1 + (free - 38) // len(ks))); ws = [-w if k == "tokens" else w for k, w in zip(ks, ws)] + [max(1, free - (gap - 1) * len(ks))]
+    gap = max(1, min(6, 1 + (free - 36) // len(ks))); ws = [-w if k == "tokens" else w for k, w in zip(ks, ws)] + [max(1, free - (gap - 1) * len(ks))]
     labels = columns([[(names[k], "grey")] for k in ks] + [[("NOTE", "grey")]], ws, room, gap)
     body = [columns([c[k] for k in ks] + [c["note"]], ws, room, gap) for c in cells] or [none]
-    counts = [p for i, (c, k) in enumerate(v["counts"]) for p in ((", " if i else "", "grey"), (shown(c), STATE[k] or "grey"))]
-    sq = v["squares"]; n_sq = max(0, min(len(sq), 40, room - len(v["progress"]) - 10))
+    counts = [p for i, (c, k) in enumerate(v["counts"]) for p in ((", " if i else "", "grey"), (shown(c), STATE[k].lower() or "grey"))]
+    sq = v["squares"]; n_sq = max(0, min(len(sq), 40, (room - len(v["progress"]) - 9) // 2))
     foot = [([("LINES  ", "grey")] + tiles(sq, n_sq) + [("   ", "")] if n_sq else []) + [(v["progress"], "")], counts or none]
     held = [r for r in rows if r["state"] == "HELD"]
     if held:                                               # what is at risk and what to do, whatever the table has room for
@@ -675,35 +682,37 @@ def screen(v, width, height=None, art=True):
         long = f": {len(held)} line{'s' if len(held) > 1 else ''}, {risk}check the wallet's channels, then resolve"
         held = [[("HELD", "AMBER"), (long if len(long) + 4 <= room else f": {risk}check channels, resolve", "amber")]]
 
-    def words(d): return [(x, STATE.get(x, "")) for x in re.split("(" + "|".join(STATE) + ")", d) if x]
-    def event(x):                                          # what happened, then its details in grey with an error code in red
-        what, rest = re.match(r"(.*?)([,:] .*)?$", x, re.S).groups()
-        return [(what, "")] + [(y, "RED" if i % 2 else "grey") for i, y in enumerate(re.split(r"\b([A-Z]+(?:_[A-Z0-9]+)+)\b", rest or "")) if y]
+    def words(d): return [(x, STATE.get(x, "").lower()) for x in re.split("(" + "|".join(STATE) + ")", d) if x]
+    def event(x):                                          # what happened, then the figures, or the error code and the CLI's words
+        what, sign, rest = re.match(r"(.*?)(?:([,:]) (.*))?$", x, re.S).groups()
+        if sign != ":": return [(what, "")] + ([("  ·  ", "rule"), (rest, "grey")] if rest else [])
+        code, words_ = re.match(r"(?:([A-Z]+(?:_[A-Z0-9]+)+)(?:: |$))?(.*)", rest, re.S).groups()
+        return [(what, "")] + ([("  " + code, "RED")] if code else []) + ([(f'  "{words_}"', "grey")] if words_ else [])
     each = [[(m + "    ", "")] + words(d) for m, d in v["miners"]] or [none]
     joined = [[p for i, (m, d) in enumerate(v["miners"]) for p in [(("   " if i else "") + m + " ", "")] + words(d)] or none]
     log_ = [[(c + "  ", "grey"), (l, "b"), ("  ", "")] + event(x) for c, l, x in v["log"]] or [none]
     if height: each += [[]] * (6 - len(each)); log_ += [[]] * (5 - len(log_))          # their full height from the start: nothing moves later
 
     def build(lvl, n):
-        one = [[]] if lvl < 6 else []; gap = [[], []] if not lvl else one; air = [[]] if lvl < 2 else []; inset = [[]] if not lvl else []
-        o = head(lvl < 2) + ([line] + one if lvl < 6 else []) + metrics + gap
-        if lvl < 7:
+        one = [[]] if lvl < 7 else []; gap = [[], []] if not lvl else one; air = [[]] if lvl < 2 else []; inset = [[]] if not lvl else []
+        o = head(lvl < 8) + ([line] if lvl < 8 else []) + one + metrics + gap
+        if lvl < 9:
             st = "edge" if cur else "rule"
             o += [[("╭─ ", st), (f" {title} ", title_st), (" " + "─" * (W - 7 - len(title)) + "╮", st)]]
             o += frame(air + fields + air + [fields2] + air, st) + [edge("╰", "╯", st)] + one
         more = [[(f"... {len(body) - n} more line{'s' if len(body) - n > 1 else ''}", "grey")]] if n < len(body) else []
         o += [edge("╭", "╮")] + frame([labels], "rule") + [edge("├", "┤")] + frame(inset + body[:n] + more + inset, "rule")
-        if lvl < 7: o += [edge("├", "┤")]
+        if lvl < 9: o += [edge("├", "┤")]
         o += frame(held + (foot if lvl < 6 else [counts + [("  ·  ", "grey"), (v["progress"], "")]]), "rule") + [edge("╰", "╯")] + gap
         if lvl < 4: o += [rule("RECENT MINERS", "one session at a time, not parallel lanes")] + (each if lvl < 2 else joined) + gap
         if lvl < 5: o += [rule("LOG", "from the ledger")] + log_ + gap
         o += [rule("INFO")] + [[("• ", "grey")] + crop(ps, W - 2) for ps, standing in v["info"]
                                if lvl < 3 or not standing and (lvl < 6 or not ps[0][0].startswith("last event "))]
-        if v["key"]: o += (one + [line] if lvl < 6 else []) + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
+        if v["key"]: o += (one + [line] if lvl < 6 else one) + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
         return o
     total = len(body); n = min(total, 40); lvl = 0
     if height:
-        for lvl in range(8):
+        for lvl in range(10):
             room_ = height - len(build(lvl, 0)) + 1        # build(.., 0) already counts a "more lines" row
             if room_ >= min(total, 4): break
         n = min(n, room_ if room_ >= total else max(1, room_ - 1))
@@ -711,8 +720,8 @@ def screen(v, width, height=None, art=True):
 
 ASCII = str.maketrans({"─": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~",
                        "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "├": "+", "┤": "+"})
-SGR = {"b": "1", "grey": "2", "rule": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "badge": "7", "chip": "7", "warn": "7",
-       "session": "7", "edge": "36", "tile": "2", "red": "31", "RED": "1;31"}
+SGR = {"b": "1", "white": "39", "grey": "2", "rule": "2", "cyan": "36", "CYAN": "1;36", "amber": "33", "AMBER": "1;33", "red": "31", "RED": "1;31",
+       "edge": "36", "tile": "2", "chip": "7", "badge": "30;42", "warn": "30;43", "session": "30;46"}
 def plain(v, width=100, height=None, color=False):
     """The same screen as ASCII lines; with color, SGR styles only repeat what the words already say."""
     out = []

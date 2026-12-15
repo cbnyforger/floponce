@@ -9,20 +9,43 @@ from rich.console import Console, Group
 from rich.live import Live
 from rich.text import Text
 
-# The designer's palette. Plain text keeps the terminal's own colour, so a light terminal stays readable.
-STYLE = {"": "", "b": "bold", "grey": "#8593a3", "rule": "#2a3542", "cyan": "#00b4d8", "CYAN": "bold #00b4d8", "amber": "#f2b544",
-         "AMBER": "bold #f2b544", "badge": "bold #0a0e13 on #6cc04a", "chip": "bold #0a0e13 on #8593a3", "warn": "bold #0a0e13 on #f2b544",
-         "session": "bold #0a0e13 on #00b4d8", "edge": "#065062", "tile": "#56687b", "red": "#f07178", "RED": "bold #f07178"}
+# The designer's palette, on its own dark background, so it looks the same in a light and a dark terminal. A terminal with 256
+# colours gets the closest ones by eye (Rich's own rounding turns the grey rules teal and the text light blue). One with 16
+# keeps its own colours and background, and no bold on a colour: many terminals brighten that until it can't be read.
+NAMES = ("bg", "text", "white", "grey", "rule", "cyan", "amber", "green", "edge", "tile", "red")
+PALETTE = {"truecolor": dict(zip(NAMES, ("#0a0e13", "#e9ecf1", "#f5f5f7", "#8593a3", "#2a3542", "#00b4d8", "#f2b544", "#6cc04a", "#065062", "#56687b", "#f07178"))),
+           "256": dict(zip(NAMES, (f"color({n})" for n in (233, 255, 231, 246, 237, 38, 221, 113, 23, 241, 210)))),
+           "standard": dict(zip(NAMES, ("black", "default", "default", "bright_black", "bright_black", "cyan", "yellow", "green", "cyan", "bright_black", "red")))}
+def styles(system):
+    """Style names of screen() -> Rich styles for one colour system, and the style of the whole area."""
+    c = PALETTE.get(system) or PALETTE["standard"]; on = "default" if c["bg"] == "black" else c["bg"]
+    bold = "" if c["bg"] == "black" else "bold "
+    s = {"": c["text"], "b": f"bold {c['text']}", "CYAN": bold + c["cyan"], "AMBER": bold + c["amber"], "RED": bold + c["red"]}
+    s.update({k: c[k] for k in ("white", "grey", "rule", "cyan", "amber", "edge", "tile", "red")})
+    s.update({k: f"{bold}{c['bg']} on {c[k2]}" if bold or k != "chip" else "reverse" for k, k2 in (("badge", "green"), ("chip", "grey"), ("warn", "amber"), ("session", "cyan"))})
+    return s, f"{c['text']} on {on}"
+STYLE = {system: styles(system) for system in PALETTE}
 
-def render(lines):
-    """screen() lines -> Rich; never markup (ids and notes are data)."""
-    return Group(*(Text.assemble(*((t, STYLE[s]) for t, s in ps), no_wrap=True, overflow="crop") for ps in lines))
+def render(lines, system="truecolor", margin=0):
+    """screen() lines -> Rich; never markup (ids and notes are data). Every row is filled to the same width."""
+    style, area = STYLE.get(system) or STYLE["standard"]; side = " " * margin
+    width = max([0] + [sum(len(t) for t, _ in ps) for ps in lines])
+    return Group(*(Text.assemble(side, *((t, style[s]) for t, s in ps), " " * (width - sum(len(t) for t, _ in ps)) + side,
+                                 style=area, no_wrap=True, overflow="crop") for ps in lines))
+
+def frame(get_lines, console):
+    """The view at the terminal's size. On its own background it gets a margin, if there is room for one."""
+    w, h = console.size; system = console.color_system; painted = system in ("truecolor", "256") and not console.no_color
+    margin = 2 if painted and w >= 100 else 0
+    lines = get_lines(w - 2 * margin, h)
+    if margin and len(lines) + 2 < h: lines = [[]] + lines + [[]]
+    return render(lines, system, margin)
 
 def live(get_lines, mode):
     """Live display under the prompt. For `run --live` it takes over stdout and stderr, so the log lines print above it."""
     console = Console(file=sys.stdout)                     # the terminal itself, whatever later wraps sys.stdout
     def get():
-        try: return render(get_lines(console.size.width, console.size.height))
+        try: return frame(get_lines, console)
         except Exception as e: return Text(f"floponce view: {type(e).__name__}", style="bold red")   # never stops a run
     return Live(get_renderable=get, console=console,
                 refresh_per_second=1, transient=False, redirect_stdout=mode == "live", redirect_stderr=mode == "live")
