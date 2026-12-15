@@ -1,5 +1,7 @@
 # floponce
 
+*one ask → one op → paid once, full stop*
+
 Run a JSONL file of requests on the [FLOP](https://github.com/flop-labs/network) testnet, **one paid session per line,
 each line paid once.**
 
