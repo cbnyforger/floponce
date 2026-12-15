@@ -229,7 +229,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.ledger_bytes(), before); self.assertFalse(os.path.exists(self.db + ".lock") and os.path.getsize(self.db + ".lock"))
     def test_watch_opens_nothing_it_should_not(self):
         p = self.tool("watch", "--db", os.path.join(self.d, "none.db"))
-        self.assertNotEqual(p.returncode, 0); self.assertIn("no ledger at", p.stderr); self.assertEqual(os.listdir(self.d), ["fakecli", "jobs.jsonl"])
+        self.assertNotEqual(p.returncode, 0); self.assertIn("no ledger at", p.stderr); self.assertEqual(sorted(os.listdir(self.d)), ["fakecli", "jobs.jsonl"])
         self.one_line(); self.run_tool("ok"); os.remove(self.db + ".lock")
         self.tool("watch", "--db", self.db); self.tool("--db", self.db, "watch", "--once")
         self.assertFalse(os.path.exists(self.db + ".lock"))           # never touches the run lock
