@@ -862,8 +862,15 @@ def screen(v, width, height=None, art=True, links=False):
     log_ = [columns([[(c, "grey")], [(l, "b")], [(what, "")]] + [quoted(ps, dw)], [8, lw, ew, dw], W, 2) for (c, l, _), (what, ps) in zip(v["log"], happened)]
     tally = [(m, re.findall(r"(\d+) (\D+?)(?= \d|$)", d)) for m, d in v["miners"]]
     if v.get("log_cleared"): log_.append([(v["log_cleared"] + "  log cleared on this screen; the ledger keeps every entry", "grey")])
-    log_ = log_ or [none]; kw = max([1] + [len(k) for _, d in tally for k, _ in d])
-    each = [[(f"{m:<8}    ", "")] + joined([[(f"{k:>{kw}}   ", ""), (w, STATE.get(w, "").lower())] for k, w in d], ("    ", "")) for m, d in tally] or [none]
+    log_ = log_ or [none]
+    def tallied(m, d):                                     # fixed columns: 2 for a count, 12 for a state; a pair that doesn't fit is left out
+        o = [(f"{m:<8}", "")]
+        for i, (k, w) in enumerate(d):
+            ps = [(" " * (8 + 20 * i + 3 - size(o)) + f"{k:>2}   ", ""), (w, STATE.get(w, "").lower())]
+            if i and size(o + ps) > W: break
+            o += ps
+        return o
+    each = [tallied(m, d) for m, d in tally] or [none]
     one = [joined([[(m + " ", "")] + joined([[(k + " ", ""), (w, STATE.get(w, "").lower())] for k, w in d], (" ", "")) for m, d in tally], ("   ", ""))] if len(tally) > 1 else each
     def footer(log_shown):
         ks = [(*v["key"], True)] + [k for k in v.get("keys", []) if k[0] != "c" or log_shown]

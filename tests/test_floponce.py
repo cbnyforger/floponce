@@ -1001,7 +1001,7 @@ class V(unittest.TestCase):
             if w == 112: self.assertIn("qwen3-coder-30b-a3b-instruct", s[4])
     def test_miners_and_log_have_columns(self):
         for w in (79, 112):
-            sec = self.sections(self.text(self.session(), w)); self.assertEqual(sec["RECENT MINERS"], ["5MinerAb    1   in session    1   held    1   settled", "5MinerGo    1   refused", "5MinerFa    1   failed"])
+            sec = self.sections(self.text(self.session(), w)); self.assertEqual(sec["RECENT MINERS"], ["5MinerAb    1   in session      1   held            1   settled", "5MinerGo    1   refused", "5MinerFa    1   failed"])
             log = sec["LOG"]; at = {re.search(r"escrow cap|SESSION_FAILED|\"", l).start() for l in log}; self.assertEqual(at, {len("00:00:00  line-1  ") + (32 if w == 112 else 26)})
             self.assertRegex(log[0], r"^\d\d:\d\d:\d\d  line-1  opened on 5MinerAb +escrow cap 0\.9$")
         v = dict(self.session(), log=[("12:00:00", "l", "failed: SESSION_FAILED: " + "word " * 40)])
@@ -1098,6 +1098,20 @@ class V(unittest.TestCase):
                     high = self.text(v := self.state(name, mode), w, 200); i = log(high); h = next(h for h in range(len(high), 200) if self.text(v, w, h) == high)
                     self.assertLessEqual(h - len(high), 5 - min(5, max(1, len(v["log"]))) + (name in ("wallet", "pool", "fee")), at)            # at most the rows that a longer LOG or STATUS would need
                     self.assertEqual(self.text(v, w, h - 1), high[:i - 1] + high[i:], at)                                                       # one row less: that line goes, and nothing else
+    def test_recent_miners_line_up(self):
+        """The counts and the states start in the same columns on every row, in every state and at every width. What doesn't fit goes, pair by pair."""
+        v = dict(self.session(), miners=[("5TestGhi", "2 settled 1 failed"), ("5DemoAbc", "1 held 1 refused 1 settled"), ("5MockJkl", "2 settled")])
+        self.assertEqual(self.sections(self.text(v))["RECENT MINERS"], ["5TestGhi    2   settled         1   failed", "5DemoAbc    1   held            1   refused         1   settled", "5MockJkl    2   settled"])
+        tally = [("5TestGhi", "1 in session 12 settled 3 failed 1 held"), ("5DemoAbc", "1 held 1 refused 1 settled"), ("5MockJkl", "10 settled 2 held"), ("5FakeDef", "3 failed")]
+        for name in self.STATES:
+            v = dict(self.state(name), miners=tally)
+            for w in (40, 46, 47, 60, 80, 100, 112, 200):
+                for rows in (self.sections(self.text(v, w))["RECENT MINERS"], self.sections(self.f.plain(v, w + 1))["RECENT MINERS"]):
+                    self.assertEqual(len(rows), 4)
+                    for l, (m, d) in zip(rows, tally):
+                        pairs = re.findall(r"(\d+) (\D+?)(?= \d|$)", d); upto = lambda n: (m + "".join(f"   {k:>2}   {what:<12}" for k, what in pairs[:n])).rstrip()
+                        self.assertEqual(l, upto(max(n for n in range(1, len(pairs) + 1) if n == 1 or len(upto(n)) <= min(w, 132))), (name, w))
+                        ends = [x.end() for x in re.finditer(r"\d+(?=   [a-z])", l)]; self.assertEqual(ends, [13 + 20 * i for i in range(len(ends))])
     def test_a_line_that_has_not_run_is_shown_as_queued(self):
         st = dict(phase="stopped", stop_reason="end of the job file", cap=20, tries=3, lines=json.dumps([{"id": i, "guard": None} for i in ("a", "not run", "c")]))
         done = self.f.view(self.snap([dict(line="a")], st)); live = self.session()
