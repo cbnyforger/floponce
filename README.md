@@ -1,6 +1,6 @@
-# floponce
+<p align="center"><img src="assets/floponce-banner.png" alt="floponce: one ask → one op → paid once, full stop. A community tool for the FLOP testnet, not a FLOP Labs product." width="100%"></p>
 
-*one ask → one op → paid once, full stop*
+# floponce
 
 Run a JSONL file of requests on the [FLOP](https://github.com/flop-labs/network) testnet, **one paid session per line,
 each line paid once.**
