@@ -11,7 +11,8 @@ from rich.text import Text
 
 # The designer's palette. Plain text keeps the terminal's own colour, so a light terminal stays readable.
 STYLE = {"": "", "b": "bold", "grey": "#8593a3", "rule": "#2a3542", "cyan": "#00b4d8", "CYAN": "bold #00b4d8", "amber": "#f2b544",
-         "AMBER": "bold #f2b544", "badge": "bold #0a0e13 on #6cc04a", "chip": "bold #0a0e13 on #8593a3", "warn": "bold #0a0e13 on #f2b544"}
+         "AMBER": "bold #f2b544", "badge": "bold #0a0e13 on #6cc04a", "chip": "bold #0a0e13 on #8593a3", "warn": "bold #0a0e13 on #f2b544",
+         "session": "bold #0a0e13 on #00b4d8", "edge": "#065062", "tile": "#56687b", "red": "#f07178", "RED": "bold #f07178"}
 
 def render(lines):
     """screen() lines -> Rich; never markup (ids and notes are data)."""

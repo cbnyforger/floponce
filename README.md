@@ -131,26 +131,35 @@ python3 floponce.py                            # bare, in a terminal, with an ex
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
   `TERM=dumb` are respected.
 
-The built-in renderer, on a test ledger (fake miners). With Rich it has colour and the block-letter name:
+The built-in renderer during a session, on a test ledger (fake miners). With Rich it has colour, line-drawing boxes, `■` and
+`□` tiles and the block-letter name. Between sessions and after the run, the same data is shown as a run summary without the
+session box:
 
 ```
 floponce    PAID RUN                                          qwen3-14b  |  floponce.db  |  11:35:56
 ----------------------------------------------------------------------------------------------------
 
-SETTLED MAX              CAP                      POOL                     FEE
-3.0 FLOP                 4/20 opened              75 eligible              12.3x
+SETTLED MAX                    CAP                             POOL                            FEE
+3.0 FLOP                       4/20 opened                     75 eligible                     12.3x
 
--- LINES -------------------------------------------------------------------------------------------
-progress  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 not run
++-  IN SESSION  -----------------------------------------------------------------------------------+
+|   LINE              OPENED          CLI TIME LIMIT        MINER           MAX FLOP         TRY   |
+|   issue-3747        11:33:43        2:13 / 30:00          5Miner4F        1.0 FLOP         1/3   |
+|   TIME USED: ######.......................................................................  7%   |
++--------------------------------------------------------------------------------------------------+
 
-line        state       try  miner     max FLOP   took  tokens  note
-----------------------------------------------------------------------------------------------------
-issue-3747  in session  1/3  5Miner4F       1.0   2:13       -  not settled yet
-issue-3746  settled     1/3  5Miner1b       1.0   3:00     655  reply accepted
-issue-3745  settled     1/3  5Miner3d       1.0   3:10     702  reply accepted
-issue-3744  settled     1/3  5Miner0a       1.0   3:20     812  reply accepted
-issue-3748  not run     0/3  -                -      -       -
-... 2 more lines
++--------------------------------------------------------------------------------------------------+
+|   LINE         STATE           TRY    MINER      MAX FLOP    TOOK    TOKENS    NOTE              |
++--------------------------------------------------------------------------------------------------+
+|   issue-3747   # in session    1/3    5Miner4F   1.0 FLOP    2:13         -    not settled yet   |
+|   issue-3746   # settled       1/3    5Miner1b   1.0 FLOP    3:00       655    reply accepted    |
+|   issue-3745   # settled       1/3    5Miner3d   1.0 FLOP    3:10       702    reply accepted    |
+|   issue-3744   # settled       1/3    5Miner0a   1.0 FLOP    3:20       812    reply accepted    |
+|   issue-3748   . not run       0/3    -          -           -            -    -                 |
+|   ... 2 more lines                                                                               |
++--------------------------------------------------------------------------------------------------+
+|   LINES  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 not run         |
++--------------------------------------------------------------------------------------------------+
 
 -- RECENT MINERS  one session at a time, not parallel lanes ----------------------------------------
 5Miner4F 1 in session   5Miner1b 1 settled   5Miner3d 1 settled   5Miner0a 1 settled
@@ -165,7 +174,7 @@ issue-3748  not run     0/3  -                -      -       -
 -- INFO --------------------------------------------------------------------------------------------
 * SETTLED MAX is the offer minimum, not a receipt
 * CAP counts failed and held lines
-* last event 11:35:46  |  LIVE (pid ok)
+* last event 11:33:43  |  LIVE (pid ok)
 * issue-3747 in session on 5Miner4F: 2:13 of 30:00; no progress until the CLI exits
 * a line in session stays HELD until resolve
 
@@ -183,13 +192,16 @@ What the labels mean:
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check.
 - **`INFO`** says what the run is doing now: reading offers, waiting (for fees, offers or the wallet), in session, or why
   it stopped.
-- **`in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a session runs (open, serve and settle
-  are one step), so this is elapsed time against the CLI's time limit (`--duration` + 600 s), not progress.
+- **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
+  session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
+  + 600 s), not progress. `#` is the time used so far, `.` the time left.
+- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` not run or refused.
 - **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 113 columns and 36 rows. A smaller terminal gets a tighter one.
+- The full layout needs about 113 columns and, during a session, 58 rows (36 for the run summary). A smaller terminal gets
+  a tighter one: a narrow one leaves out the TOKENS and TOOK columns, and a very short one the session box.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
   variable or the command line, so a screenshot is safe to share. It never opens the run's lock file.
 
