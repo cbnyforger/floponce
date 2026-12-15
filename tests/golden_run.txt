@@ -1,0 +1,152 @@
+## ok, then a re-run: ok 
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: settled settled
+HH:MM:SS l1 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l1: settled settled
+HH:MM:SS l2 -> 5Miner3 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l2: settled settled
+-- stderr
+
+## ok, then a re-run: ok 
+rc 0
+-- stdout
+HH:MM:SS l0: done
+HH:MM:SS l1: done
+HH:MM:SS l2: done
+-- stderr
+
+## fail, 2 tries: fail --tries 2
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: failed boom
+HH:MM:SS l0 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: failed boom
+HH:MM:SS l0: 2 tries used, giving up
+HH:MM:SS l1 -> 5Miner3 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l1: failed boom
+HH:MM:SS l1 -> 5Miner0 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l1: failed boom
+HH:MM:SS l1: 2 tries used, giving up
+HH:MM:SS l2 -> 5Miner0 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l2: failed boom
+HH:MM:SS l2 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l2: failed boom
+HH:MM:SS l2: 2 tries used, giving up
+-- stderr
+
+## unknown is held, then ok: unknown 
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: unknown timeout
+HH:MM:SS l1 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l1: unknown timeout
+HH:MM:SS l2 -> 5Miner3 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l2: unknown timeout
+-- stderr
+
+## unknown is held, then ok: ok 
+rc 0
+-- stdout
+HH:MM:SS l0: held (outcome unknown; see status)
+HH:MM:SS l1: held (outcome unknown; see status)
+HH:MM:SS l2: held (outcome unknown; see status)
+-- stderr
+
+## fee refusals: fee --tries 1 --cap 1 --max-misses 3
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: noffer direct session open refused: chain fee multiplier 84.5
+HH:MM:SS l0 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: noffer direct session open refused: chain fee multiplier 84.5
+HH:MM:SS l0 -> 5Miner3 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: noffer direct session open refused: chain fee multiplier 84.5
+HH:MM:SS 3 opens refused before a channel (offers gone or fees): stopping
+-- stderr
+
+## no offer: nooffer --max-misses 2
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: noffer no live signed offer matches
+HH:MM:SS l0 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: noffer no live signed offer matches
+HH:MM:SS 2 opens refused before a channel (offers gone or fees): stopping
+-- stderr
+
+## cap 2: ok --cap 2
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: settled settled
+HH:MM:SS l1 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l1: settled settled
+HH:MM:SS cap of 2 opened sessions reached
+-- stderr
+
+## guard skips: ok 
+rc 0
+-- stdout
+HH:MM:SS skip big: ~369,660 G_n planned (> 240,000): shorten the prompt
+HH:MM:SS skip pad: prompt ~2728 tokens is more than 4x max_tokens 100: shorten it or ask for a longer answer
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: settled settled
+-- stderr
+
+## dry run: ok --dry-run
+rc 0
+-- stdout
+HH:MM:SS DRY l0 -> 5Miner2 qwen/qwen3-14b escrow 1 (5 eligible)
+HH:MM:SS DRY l1 -> 5Miner1 qwen/qwen3-14b escrow 1 (5 eligible)
+HH:MM:SS DRY l2 -> 5Miner3 qwen/qwen3-14b escrow 1 (5 eligible)
+-- stderr
+
+## min pool wait: ok --min-pool 9 --max-waits 1
+rc 0
+-- stdout
+HH:MM:SS 5 eligible offers (< 9); waiting 0 s
+HH:MM:SS fewer than 9 eligible offers 2 times: stopping
+-- stderr
+
+## exclude all: ok --exclude <D>/ex.txt --min-pool 1
+rc 0
+-- stdout
+HH:MM:SS fewer than 1 eligible offers 1 times: stopping
+-- stderr
+
+## short reply: short --cap 1
+rc 0
+-- stdout
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: settled settled
+HH:MM:SS l0: settled but reply not accepted (reply too short (10 chars)); the line stays settled and is not paid again
+HH:MM:SS cap of 1 opened sessions reached
+-- stderr
+
+## indexer down: ok --cap 1 --indexer http://127.0.0.1:9
+rc 0
+-- stdout
+HH:MM:SS offers from http://127.0.0.1:9 unavailable: <urlopen error [Errno N] Connection refused>
+HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS l0: settled settled
+HH:MM:SS cap of 1 opened sessions reached
+-- stderr
+
+## registry key claimed: ok --registry <D>/s12/reg.db
+rc 0
+-- stdout
+HH:MM:SS a -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
+HH:MM:SS a: settled settled
+HH:MM:SS b: work key k#1 already claimed in the registry: skipped
+-- stderr
+
+## lock refused: ok 
+rc 1
+-- stdout
+
+-- stderr
+another floponce run holds <D>/s13/l.db.lock; wait for it or use another --db

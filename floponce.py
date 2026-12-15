@@ -48,11 +48,28 @@ def est_tokens(text): return math.ceil(len(text) / 3.3)     # conservative (real
 def strip_think(s): return re.sub(r"(?s)<think>.*?</think>", "", s or "").strip()
 
 # ---------- ledger ----------
+# Outcome columns added in 0.2 (NULL in older rows): when the CLI exited, what its result JSON said, the planned compute,
+# and why a settled reply was not accepted for the page (NULL = accepted).
+NEW_COLS = (("end_ts", "INTEGER"), ("completion_tokens", "INTEGER"), ("finish_reason", "TEXT"), ("cooperative", "INTEGER"),
+            ("verified_turns", "INTEGER"), ("planned_gn", "INTEGER"), ("reply_note", "TEXT"))
+# One overwritten row (id 1) that `watch` reads: what the run is doing now. Advisory only, never the money record, and it
+# never holds the keystore path, the password variable, the jobs path or argv.
+STATUS_COLS = ("pid INTEGER, started_ts INTEGER, updated_ts INTEGER, phase TEXT, line TEXT, miner TEXT, escrow REAL, pool INTEGER, "
+               "fee REAL, note TEXT, stop_reason TEXT, model TEXT, cap INTEGER, tries INTEGER, per_miner INTEGER, duration INTEGER, "
+               "max_fee REAL, dry_run INTEGER, lines TEXT")
+
 def db(path):
     c = sqlite3.connect(path, isolation_level=None); c.execute("PRAGMA journal_mode=WAL")
     c.execute("""CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY, line TEXT, ts INTEGER, miner TEXT, model TEXT,
                  escrow REAL, indexer TEXT, state TEXT, channel TEXT, settle_tx TEXT, reply TEXT, detail TEXT, prompt_chars INTEGER)""")
+    have = {r[1] for r in c.execute("PRAGMA table_info(attempts)")}
+    for col, typ in NEW_COLS:                              # CREATE TABLE IF NOT EXISTS never adds columns to an older ledger
+        if col not in have:
+            try: c.execute(f"ALTER TABLE attempts ADD COLUMN {col} {typ}")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e): raise      # another process added it first
     c.execute("CREATE INDEX IF NOT EXISTS attempts_line ON attempts(line)")
+    c.execute(f"CREATE TABLE IF NOT EXISTS run_status(id INTEGER PRIMARY KEY, {STATUS_COLS})")
     return c
 # attempt states: opening (written before the CLI starts) -> settled | noffer (nothing opened) | failed (no channel)
 #                 | unknown (a channel may exist; never retried until `resolve`)
@@ -132,7 +149,9 @@ def run_session(a, o, prompt, max_tokens):
         except Exception: pass
     ch = j.get("channel")
     if j.get("settle_tx") or (rc == 0 and j.get("reply") is not None and ch):
-        return dict(state="settled", channel=ch, settle_tx=j.get("settle_tx"), reply=j.get("reply"), detail="settled")
+        extra = {k: j.get(k) for k in ("completion_tokens", "finish_reason", "cooperative", "verified_turns")}
+        extra = {k: v if isinstance(v, (int, float, str)) else None for k, v in extra.items()}   # scalars only (a bool is an int)
+        return dict(state="settled", channel=ch, settle_tx=j.get("settle_tx"), reply=j.get("reply"), detail="settled", **extra)
     detail = (j.get("message") or j.get("error") or j.get("code") or out.strip()[-300:])
     detail = detail if isinstance(detail, str) else json.dumps(detail)
     if not ch and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
@@ -152,12 +171,31 @@ def load_jobs(path):
         ids.add(j["id"]); jobs.append(j)
     return jobs
 
+def planned_gn(a, j): return gn_per_token(a.model) * (est_tokens(j["prompt"]) + int(j.get("max_tokens") or a.max_tokens))
+
 def guard(a, j):
     """-> why this line must not run (the 250k G_n and prompt <= ratio x answer rules), or None."""
-    mt = int(j.get("max_tokens") or a.max_tokens); pt = est_tokens(j["prompt"]); g = gn_per_token(a.model) * (pt + mt)
+    mt = int(j.get("max_tokens") or a.max_tokens); pt = est_tokens(j["prompt"]); g = planned_gn(a, j)
     if g > a.max_gn: return f"~{g:,.0f} G_n planned (> {a.max_gn:,}): shorten the prompt"
     if pt > a.ratio * mt: return f"prompt ~{pt} tokens is more than {a.ratio:g}x max_tokens {mt}: shorten it or ask for a longer answer"
     return None
+
+# ---------- run status for `watch`: advisory, so it never stops a run, and never written between BEGIN and COMMIT ----------
+def status_begin(c, a, verdicts):
+    try:
+        c.execute("INSERT OR REPLACE INTO run_status(id, pid, started_ts, updated_ts, phase, model, cap, tries, per_miner, duration, "
+                  "max_fee, dry_run, lines) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (os.getpid(), now(), now(), "starting", a.model, a.cap, a.tries, a.per_miner, a.duration, a.max_fee_multiplier,
+                   int(bool(a.dry_run)), json.dumps([{"id": lid, "guard": why} for lid, why in verdicts])))
+    except Exception:
+        pass
+def note(c, **f):
+    """Overwrite fields of the run_status row (phase, line, miner prefix, escrow, pool, fee, note, stop_reason)."""
+    try:
+        f["updated_ts"] = now()
+        c.execute(f"UPDATE run_status SET {', '.join(k + '=?' for k in f)} WHERE id=1", tuple(f.values()))
+    except Exception:
+        pass
 
 def cmd_run(a):
     jobs = load_jobs(a.jobs); c = db(a.db)
@@ -169,63 +207,98 @@ def cmd_run(a):
         exclude |= {l.split()[0] for l in open(f) if l.strip() and not l.startswith("#")}
     opened = lambda: c.execute("SELECT count(*) FROM attempts WHERE state NOT IN ('noffer')").fetchone()[0]
     per_miner = lambda m: c.execute("SELECT count(*) FROM attempts WHERE miner=? AND state NOT IN ('noffer')", (m,)).fetchone()[0]
-    bad = [(j["id"], guard(a, j)) for j in jobs]; bad = [b for b in bad if b[1]]
+    verdicts = [(j["id"], guard(a, j)) for j in jobs]; bad = [b for b in verdicts if b[1]]
     for lid, why in bad: log(f"skip {lid}: {why}")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
     misses = nmiss = 0
     reg = registry(a.registry) if a.registry else None
-    for j in todo:
-        while True:
-            state, rows = line_state(c, j["id"])
-            if state != "open": log(f"{j['id']}: {'done' if state == 'done' else 'held (outcome unknown; see status)'}"); break
-            tries = sum(1 for r in rows if r[0] not in ("noffer",))
-            if tries >= a.tries: log(f"{j['id']}: {tries} tries used, giving up"); break
-            if opened() >= a.cap: log(f"cap of {a.cap} opened sessions reached"); return
-            tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
-            pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
-                    if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
-            if len(pool) < a.min_pool:
-                misses += 1
-                if misses > a.max_waits: log(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
-                log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s"); time.sleep(a.wait); continue
-            fm = None if a.dry_run else fee_multiplier(a.rpc)
-            if fm is not None and fm > a.max_fee_multiplier:      # the CLI refuses the open above its ceiling (50x by default)
-                misses += 1
-                if misses > a.max_waits: log(f"fee multiplier {fm:.1f}x above {a.max_fee_multiplier:g}x {misses} times: stopping"); return
-                log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s"); time.sleep(a.wait); continue
-            o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
-            if a.dry_run: log(f"DRY {j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} ({len(pool)} eligible)"); break
-            c.execute("BEGIN IMMEDIATE")                       # re-check and record the open in one transaction
-            if line_state(c, j["id"])[0] != "open" or opened() >= a.cap or per_miner(o["miner"]) >= a.per_miner:
-                c.execute("ROLLBACK"); continue
-            claimed = reg is not None and j.get("key")
-            if claimed and not claim(reg, j["key"], j["id"]):
-                c.execute("ROLLBACK"); log(f"{j['id']}: work key {j['key']} already claimed in the registry: skipped"); break
-            try:
-                aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars) VALUES(?,?,?,?,?,?,?,?)",
-                                (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"], "opening", len(j["prompt"]))).lastrowid
-                c.execute("COMMIT")
-            except BaseException:                              # no session was started: undo, and free the key this run just claimed
-                try: c.execute("ROLLBACK")
-                except sqlite3.Error: pass
-                if claimed: settle_key(reg, j["key"], "failed")
-                raise
-            log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP")
-            r = run_session(a, o, j["prompt"], mt)
-            c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=? WHERE id=?",
-                      (r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), aid))
-            if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
-            log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}")
-            if r["state"] == "settled":
-                why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
-                if why: log(f"{j['id']}: settled but reply not accepted ({why}); the line stays settled and is not paid again")
-                break
-            if r["state"] == "unknown": break
-            if r["state"] == "noffer":
-                nmiss += 1
-                if nmiss >= a.max_misses: log(f"{nmiss} opens refused before a channel (offers gone or fees): stopping"); return
+    status_begin(c, a, verdicts)
+    st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
+    def stop(msg): log(msg); st["stop"] = msg
+    try:
+        for j in todo:
+            note(c, phase="between", line=j["id"], miner=None, escrow=None, note=None)
+            while True:
+                state, rows = line_state(c, j["id"])
+                if state != "open":
+                    msg = 'done' if state == 'done' else 'held (outcome unknown; see status)'
+                    log(f"{j['id']}: {msg}"); note(c, note=msg); break
+                tries = sum(1 for r in rows if r[0] not in ("noffer",))
+                if tries >= a.tries: log(f"{j['id']}: {tries} tries used, giving up"); note(c, note=f"{tries} tries used, giving up"); break
+                if opened() >= a.cap: stop(f"cap of {a.cap} opened sessions reached"); return
+                tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
+                note(c, phase="reading_offers", note="reading signed offers")
+                pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
+                        if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
+                note(c, pool=len(pool))
+                if len(pool) < a.min_pool:
+                    misses += 1
+                    if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
+                    log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
+                    note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); next check in {a.wait} s")
+                    time.sleep(a.wait); continue
+                if not a.dry_run: note(c, note="reading the chain fee multiplier")
+                fm = None if a.dry_run else fee_multiplier(a.rpc)
+                if fm is not None: note(c, fee=fm)
+                if fm is not None and fm > a.max_fee_multiplier:      # the CLI refuses the open above its ceiling (50x by default)
+                    misses += 1
+                    if misses > a.max_waits: stop(f"fee multiplier {fm:.1f}x above {a.max_fee_multiplier:g}x {misses} times: stopping"); return
+                    log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
+                    note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; next check in {a.wait} s")
+                    time.sleep(a.wait); continue
+                o = random.choice(pool); mt = int(j.get("max_tokens") or a.max_tokens)
+                if a.dry_run:
+                    log(f"DRY {j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} ({len(pool)} eligible)")
+                    note(c, phase="between", miner=o["miner"][:8], escrow=o["escrow"],
+                         note=f"dry run: would open on {o['miner'][:8]}, escrow {o['escrow']:g}"); break
+                c.execute("BEGIN IMMEDIATE")                       # re-check and record the open in one transaction
+                if line_state(c, j["id"])[0] != "open" or opened() >= a.cap or per_miner(o["miner"]) >= a.per_miner:
+                    c.execute("ROLLBACK"); continue
+                claimed = reg is not None and j.get("key")
+                if claimed and not claim(reg, j["key"], j["id"]):
+                    c.execute("ROLLBACK"); log(f"{j['id']}: work key {j['key']} already claimed in the registry: skipped")
+                    note(c, note="work key already claimed in the registry: skipped"); break
+                try:
+                    aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars, planned_gn) "
+                                    "VALUES(?,?,?,?,?,?,?,?,?)", (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"],
+                                                                  "opening", len(j["prompt"]), math.ceil(planned_gn(a, j)))).lastrowid
+                    c.execute("COMMIT")
+                except BaseException:                              # no session was started: undo, and free the key this run just claimed
+                    try: c.execute("ROLLBACK")
+                    except sqlite3.Error: pass
+                    if claimed: settle_key(reg, j["key"], "failed")
+                    raise
+                st["line"] = j["id"]
+                log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP")
+                note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"],
+                     note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
+                r = run_session(a, o, j["prompt"], mt); end = now(); why = None
+                if r["state"] == "settled":                        # checked before the UPDATE so the verdict is stored with it
+                    try: why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
+                    except Exception as e: why = f"reply check failed ({type(e).__name__})"
+                c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=?, end_ts=?, completion_tokens=?, "
+                          "finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
+                          (r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
+                           r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
+                st["line"] = None
+                if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
+                log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}")
+                note(c, phase="between", note=f"{r['state']}: {r.get('detail', '')[:120]}")
+                if r["state"] == "settled":
+                    if why: log(f"{j['id']}: settled but reply not accepted ({why}); the line stays settled and is not paid again")
+                    break
+                if r["state"] == "unknown": break
+                if r["state"] == "noffer":
+                    nmiss += 1
+                    if nmiss >= a.max_misses: stop(f"{nmiss} opens refused before a channel (offers gone or fees): stopping"); return
+                time.sleep(a.gap)
             time.sleep(a.gap)
-        time.sleep(a.gap)
+    except BaseException as e:
+        st["stop"] = ("interrupted (Ctrl-C)" if isinstance(e, KeyboardInterrupt) else f"stopped by {type(e).__name__}") + \
+                     (f"; {st['line']} is HELD until resolve" if st["line"] else "")
+        raise
+    finally:
+        note(c, phase="stopped", stop_reason=st["stop"])
 
 def cmd_status(a):
     c = db(a.db)
