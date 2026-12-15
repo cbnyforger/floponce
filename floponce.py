@@ -14,7 +14,7 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, fcntl, json, math, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
+import argparse, atexit, fcntl, json, math, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
@@ -228,22 +228,27 @@ class WalletLock:
         try: self.mine() and os.rmdir(self.path)
         except OSError: pass
 
-def wait_for_wallet(c, lock, line, limit):
-    """Wait until no other program uses the wallet; False after `limit` s. The live view counts the wait."""
-    t0 = time.monotonic()
+def wait_for_wallet(c, lock, line, limit, keys):
+    """Wait until no other program uses the wallet; False after `limit` s. The live view counts the wait, and its key k asks
+    the other program to finish (--wallet-stop-file)."""
+    t0 = time.monotonic(); keys.ask.clear()                # a press counts only during a wait
     while not lock.take():
-        w = int(time.monotonic() - t0)
+        w = int(time.monotonic() - t0); pressed = keys.ask.is_set()
         if w >= limit: return False
         if not w: log(f"the wallet is in use by another program; waiting up to {mmss(limit)}", in_view=True)
         note(c, phase="waiting_wallet", line=line, miner=None, escrow=None,
-             note=f"another program is using this wallet; starts when it finishes ({mmss(w)})")
-        time.sleep(min(2, limit - w))
+             note=f"{keys.request() or 'another program is using this wallet; starts when it finishes'} ({mmss(w)})")
+        if pressed: keys.redraw()
+        keys.ask.wait(min(2, limit - w))                   # a press ends this pause at once
     return True
 
 def cmd_run(a):
     jobs = load_jobs(a.jobs)
     if a.wallet_lock and not os.access(os.path.dirname(os.path.abspath(a.wallet_lock)), os.W_OK):
         sys.exit("--wallet-lock: the folder that would hold the lock doesn't exist or can't be written")
+    if a.wallet_stop_file and not a.wallet_lock: sys.exit("--wallet-stop-file needs --wallet-lock")
+    if a.wallet_stop_file and (os.path.isdir(a.wallet_stop_file) or not os.access(os.path.dirname(os.path.abspath(a.wallet_stop_file)), os.W_OK)):
+        sys.exit("--wallet-stop-file: it is a folder, or the folder that would hold it doesn't exist or can't be written")
     lockf = open(a.db + ".lock", "w")                      # one run per ledger: a second process could pass the same checks
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: sys.exit(f"another floponce run holds {a.db}.lock; wait for it or use another --db")
@@ -263,14 +268,17 @@ def cmd_run(a):
     def stop(msg): log(msg, in_view=True); st["stop"] = msg
     lock = WalletLock(a.wallet_lock) if a.wallet_lock and not a.dry_run else None
     if lock: signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))     # closing the terminal also frees the wallet
+    keys = Keys(a.wallet_stop_file)                        # does nothing until the live view is up
     shown = None                                           # --live: the same read-only view, under the few lines it doesn't show
     if a.live and not terminal_ok(): print("floponce: --live needs a terminal; running without the live view", file=sys.stderr)
     try:
         if a.live and terminal_ok():                       # advisory: a view that fails never stops the run
             real = sys.stdout
-            try: v = live_view(a.db, a.plain, "live"); v.__enter__(); shown = v; sys.stdout = SafeOut(sys.stdout, real)
+            try: keys.__enter__(); keys.listen()
+            except Exception: keys.__exit__()              # no keys then; the view lists only Ctrl-C
+            try: v = live_view(a.db, a.plain, "live", keys); v.__enter__(); shown = v; sys.stdout = SafeOut(sys.stdout, real)
             except Exception as e:
-                sys.stdout = real; real.write("\x1b[?25h")
+                keys.__exit__(); sys.stdout = real; real.write("\x1b[?25h")
                 print(f"floponce: live view unavailable ({type(e).__name__}); running without it", file=sys.stderr)
         for j in todo:
             while True:
@@ -283,7 +291,7 @@ def cmd_run(a):
                     log(f"{j['id']}: {tries} tries used, giving up", in_view=True)
                     note(c, phase="between", line=j["id"], miner=None, escrow=None, note=f"{tries} tries used, giving up"); break
                 if opened() >= a.cap: stop(f"cap of {a.cap} opened sessions reached"); return
-                if lock and not wait_for_wallet(c, lock, j["id"], a.wait * a.max_waits):
+                if lock and not wait_for_wallet(c, lock, j["id"], a.wait * a.max_waits, keys):
                     stop("the wallet was still in use: stopping (if no other program uses it, remove the --wallet-lock folder)"); return
                 tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
                 note(c, phase="reading_offers", line=j["id"], miner=None, escrow=None, note="reading signed offers")
@@ -360,6 +368,7 @@ def cmd_run(a):
     finally:
         if lock: lock.release()
         note(c, phase="stopped", stop_reason=st["stop"])
+        keys.__exit__()
         if shown:
             if isinstance(sys.stdout, SafeOut): sys.stdout = sys.stdout.view
             try: shown.__exit__(None, None, None)
@@ -470,8 +479,9 @@ def mmss(s): return f"{int(s) // 60}:{int(s) % 60:02d}" if s is not None and s >
 LIVE_LABEL = {"LIVE": "LIVE (pid ok)", "LIVE?": "LIVE? (pid ok, start time unknown)", "STALE": "STALE (run gone, no stop record)",
               "DONE": "DONE", None: "no run status (older ledger, or no run yet)"}
 
-def view(s, mode="watch"):
-    """What the screen says. Every state is a word; the INFO notes say what the numbers are and are not."""
+def view(s, mode="watch", keys=None):
+    """What the screen says. Every state is a word; the INFO notes say what the numbers are and are not. `keys`: the Keys of the
+    terminal the screen is on, if it has any."""
     rs, att, live, t_now = s["status"] or {}, s["attempts"], s["live"], s["now"]
     alive = live in ("LIVE", "LIVE?"); tries = rs.get("tries"); by = {}
     for x in att: by.setdefault(x["line"], []).append(x)
@@ -547,10 +557,10 @@ def view(s, mode="watch"):
         m = scrub(x["miner"] or "–")[:8]; w = word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
         per.setdefault(m, {}); per[m][w] = per[m].get(w, 0) + 1
     v["miners"] = [(m, " ".join(f"{k} {w}" for w, k in d.items())) for m, d in list(per.items())[:6]]
-    ev = []
+    ev = []; cleared, top, running = keys and keys.mark or (None, -1, ())
     for x in att[-12:]:
-        ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {scrub(x['miner'] or '–')[:8]}, escrow cap {x['escrow'] or 0:.1f}"))
-        if x["state"] != "opening":
+        if x["id"] > top: ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {scrub(x['miner'] or '–')[:8]}, escrow cap {x['escrow'] or 0:.1f}"))
+        if x["state"] != "opening" and (x["id"] > top or x["id"] in running):
             d = scrub(x["detail"])[:90]
             txt = {"settled": "settled" + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
                               (f", finish {scrub(x['finish_reason'])}" if x["finish_reason"] else ""),
@@ -558,7 +568,13 @@ def view(s, mode="watch"):
             ev.append((x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
     ev.sort(reverse=True)
     v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # what the run does now is in INFO
+    v["log_cleared"] = clock(cleared) if cleared else None                   # when c hid the entries up to then, on this screen only
     v["key"] = ("q", "quit") if mode == "watch" else ("ctrl-c", "stop the run") if mode == "live" and alive else None
+    v["keys"] = []                                         # the other keys: (key, what it does, whether a press does something now)
+    if v["key"] and keys and keys.fd is not None:
+        if mode == "live" and phase == "waiting_wallet" and keys.stop_file:
+            v["keys"].append(("k", "asked for the wallet", False) if keys.asked else ("k", "ask for the wallet", True))
+        v["keys"].append(("c", "clear the log", True))
     return v
 
 ART = (("█▀▀ █   ", "█▀█", " █▀█ ", "█▀█", " █▄ █ █▀▀ █▀▀"), ("█▀  █   ", "█ █", " █▀▀ ", "█ █", " █ ▀█ █   █▀▀"),
@@ -611,7 +627,7 @@ def doing(v):
     text, st = next(ps[0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
     if any(r["state"] == "in session" for r in v["rows"]): return "IN SESSION", "session"
     return {"b": ("DONE", "chip"), "AMBER": ("STALE", "warn"), "amber": ("WAITING", "warn"), "grey": ("NO RUN STATUS", "chip")}.get(st) or \
-           ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["log"] else "BETWEEN SESSIONS", "chip")
+           ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["miners"] else "BETWEEN SESSIONS", "chip")
 
 def screen(v, width, height=None, art=True):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. At a given size each
@@ -692,8 +708,16 @@ def screen(v, width, height=None, art=True):
         return [(what, "")] + ([("  " + code, "RED")] if code else []) + ([(f'  "{words_}"', "grey")] if words_ else [])
     each = [[(m + "    ", "")] + words(d) for m, d in v["miners"]] or [none]
     joined = [[p for i, (m, d) in enumerate(v["miners"]) for p in [(("   " if i else "") + m + " ", "")] + words(d)] or none]
-    log_ = [[(c + "  ", "grey"), (l, "b"), ("  ", "")] + event(x) for c, l, x in v["log"]] or [none]
-    if height: each += [[]] * (6 - len(each)); log_ += [[]] * (5 - len(log_))          # their full height from the start: nothing moves later
+    log_ = [[(c + "  ", "grey"), (l, "b"), ("  ", "")] + event(x) for c, l, x in v["log"]]
+    if v.get("log_cleared"): log_ = (log_ + [[(v["log_cleared"] + "  log cleared on this screen; the ledger keeps every entry", "grey")]])[:5]     # no blank rows
+    else: log_ = log_ or [none]; log_ += [[]] * (5 - len(log_) if height else 0)
+    if height: each += [[]] * (6 - len(each))              # both at full height from the start: nothing moves later
+    def footer(log_shown):
+        ks = [(*v["key"], True)] + [k for k in v.get("keys", []) if k[0] != "c" or log_shown]
+        for short in (False, True):                        # a narrow terminal gets the first word of each
+            ps = [p for k, what, on in ks for p in (("   ", ""), (f" {k} ", "chip" if on else "grey"), (" " + (what.split()[0] if short else what), "grey"))][1:]
+            if size(ps) <= W: break
+        return ps
 
     def build(lvl, n):
         keep = [[]] if lvl < 12 else []; one = [[]] if lvl < 8 else []; gap = [[], []] if not lvl else one
@@ -710,12 +734,13 @@ def screen(v, width, height=None, art=True):
         if lvl < 5: o += [rule("LOG", "from the ledger")] + log_ + gap
         o += [rule("INFO")] + [[("• ", "grey")] + crop(ps, W - 2) for ps, standing in v["info"]
                                if lvl < 3 or not standing and (lvl < 6 or not ps[0][0].startswith("last event "))]
-        if v["key"]: o += (keep + [line] if lvl < 6 else []) + 2 * keep + [[(f" {v['key'][0]} ", "chip"), (" " + v["key"][1], "grey")]]
+        if v["key"]: o += (keep + [line] if lvl < 6 else []) + 2 * keep + [footer(lvl < 5)]
         return o
     total = len(body); n = min(total, 40); lvl = 0
     if height:
         for lvl in range(13):
             room_ = height - len(build(lvl, 0)) + 1        # build(.., 0) already counts a "more lines" row
+            if lvl < 5: room_ -= 5 - len(log_)             # a cleared log keeps its claim, so what is above it stays in place
             if room_ >= min(total, 4 if lvl < 8 else 3): break
         n = min(n, room_ if room_ >= total else max(1, room_ - 1))
     return [crop(ps, W) for ps in build(lvl, n)]
@@ -786,22 +811,73 @@ _drawn = {"ok": True}                                      # False while the vie
 def view_on_screen(): return isinstance(sys.stdout, SafeOut) and not sys.stdout.failed and _drawn["ok"]
 
 class Keys:
-    """Single keypresses from a terminal stdin (cbreak: no echo, Ctrl-C still works); without one, just a sleep."""
+    """Single keypresses from a terminal stdin (cbreak: no echo, Ctrl-C still works); without one, just a sleep. The terminal gets
+    its settings back on every way out. In the background it is left alone: reading or changing it there would stop the run.
+    Also what the keys of a live view did: c clears the LOG of this screen (only `mark` changes, never the ledger), and k asks
+    the program that holds the wallet to finish, by creating --wallet-stop-file."""
+    def __init__(self, stop_file=None):
+        self.fd = self.old = self.t = self.mark = self.error = None; self.stop_file, self.asked, self.seen = stop_file, False, []
+        self.ask, self.done, self.sigs, self.draw = threading.Event(), threading.Event(), [], lambda: None
     def __enter__(self):
-        self.fd = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
-        if self.fd is not None:
-            import termios, tty; self.old = termios.tcgetattr(self.fd); tty.setcbreak(self.fd)
+        fd = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
+        if fd is not None and self.foreground(fd):
+            import termios, tty; self.old = termios.tcgetattr(fd); self.fd = fd; atexit.register(self.restore)
+            self.sigs = [x for x in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) if signal.getsignal(x) == signal.SIG_DFL]
+            for x in self.sigs: signal.signal(x, self.killed)
+            tty.setcbreak(fd)
         return self
     def __exit__(self, *exc):
-        if self.fd is not None:
-            import termios; termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+        self.done.set(); self.t and self.t.join(5); self.restore(); atexit.unregister(self.restore)
+        for x in self.sigs: signal.signal(x, signal.SIG_DFL)
+        self.sigs = []
+    def foreground(self, fd):
+        try: return os.tcgetpgrp(fd) == os.getpgrp()
+        except OSError: return True                        # not our controlling terminal: no job control, so nothing stops us
+    def restore(self):
+        fd, self.fd = self.fd, None
+        if fd is None or not self.foreground(fd): return   # in the background the terminal already has the shell's settings
+        import termios
+        try: termios.tcsetattr(fd, termios.TCSANOW, self.old)
+        except termios.error: pass                         # the terminal is gone
+    def killed(self, sig, frame):
+        """Die of the signal as without keys (a session in progress is left alone), but give the terminal and its cursor back first."""
+        self.restore()
+        try: os.write(1, b"\x1b[?25h")
+        except OSError: pass
+        signal.signal(sig, signal.SIG_DFL); os.kill(os.getpid(), sig)
     def get(self, timeout):
-        if self.fd is None: time.sleep(timeout); return None
+        fd = self.fd
+        if fd is None or not self.foreground(fd): time.sleep(timeout); return None
         import select
-        if not select.select([self.fd], [], [], timeout)[0]: return None
-        k = os.read(self.fd, 1)
+        if not select.select([fd], [], [], timeout)[0]: return None
+        k = os.read(fd, 1)
         if not k: self.fd = None                           # stdin closed
         return k.decode(errors="ignore")
+    def listen(self):
+        """Read the keys in a thread: the run itself spends its time blocked in a session or a wait."""
+        def loop():
+            try:
+                while not self.done.is_set(): self.press(self.get(0.2))
+            except Exception: self.restore()               # the run goes on without keys
+        if self.fd is not None: self.t = threading.Thread(target=loop, daemon=True); self.t.start()
+    def press(self, k):
+        if k in ("k", "K"): self.ask.set()                 # wait_for_wallet acts on it, and nothing else does
+        if k in ("c", "C"):                                # the entries on the screen, not one that arrived since it was drawn
+            self.mark = (time.time(), max([x["id"] for x in self.seen], default=-1), {x["id"] for x in self.seen if x["state"] == "opening"}); self.redraw()
+    def request(self):
+        """During a wait for the wallet: pass on a press of k. -> what to say instead of the usual text, or None. The file stays until the
+        other program removes it, so a second press changes nothing; once it is gone, k can ask again."""
+        pressed = self.ask.is_set(); self.ask.clear()
+        if not self.stop_file: return None
+        if pressed:
+            try: open(self.stop_file, "a").close(); self.error = None
+            except OSError as e: self.error = type(e).__name__
+        self.asked = os.path.exists(self.stop_file)
+        if self.asked: return "asked for the wallet: the other program is finishing its sessions"
+        return f"could not ask for the wallet ({self.error}); starts when the other program finishes" if self.error else None
+    def redraw(self):
+        try: self.draw()
+        except Exception: pass                             # the view redraws itself every second anyway
 
 def terminal_ok(): return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 def color_ok(): return terminal_ok() and "NO_COLOR" not in os.environ
@@ -816,18 +892,18 @@ def rich_ui():
     finally:
         sys.path.pop(0)
 
-def live_view(path, plain_only, mode):
+def live_view(path, plain_only, mode, keys):
     """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
     ui = None if plain_only else rich_ui()
     def drawn(draw):
-        try: out = draw(view(snapshot(path), mode))
+        try: s = snapshot(path); keys.seen = s["attempts"]; out = draw(view(s, mode, keys))
         except Exception: _drawn["ok"] = False; raise
         _drawn["ok"] = True; return out
-    if ui: return ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1)), mode)
+    if ui: shown = ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1)), mode); keys.draw = shown.refresh; return shown
     def frame():
         w, h = shutil.get_terminal_size((100, 40))
         return drawn(lambda v: plain(v, w, h - 1, color_ok()))[:max(1, h - 1)]
-    return Region(frame)
+    shown = Region(frame); keys.draw = shown.draw; return shown
 
 def cmd_watch(a):
     if not os.path.isfile(a.db): sys.exit(f"no ledger at {a.db}: start a run first, or pass --db")
@@ -836,8 +912,8 @@ def cmd_watch(a):
     if a.once or not terminal_ok():                        # pipes, cron, CI, TERM=dumb: one snapshot, no cursor movement
         print("\n".join(plain(view(snap, "once"), shutil.get_terminal_size((160, 40))[0]))); return
     try:
-        with Keys() as keys, live_view(a.db, a.plain, "watch"):
-            while keys.get(1.0) not in ("q", "Q", "\x03"): pass          # \x03: Ctrl-C read as a key
+        with Keys() as keys, live_view(a.db, a.plain, "watch", keys):
+            while (k := keys.get(1.0)) not in ("q", "Q", "\x03"): keys.press(k)       # \x03: Ctrl-C read as a key
     except KeyboardInterrupt:
         pass
 
@@ -860,6 +936,8 @@ def main():
     r.add_argument("--registry", help="shared SQLite work registry: lines with a 'key' are paid once across ledgers and tools")
     r.add_argument("--wallet-lock", metavar="DIR", help="share the wallet with other tools: wait while this folder exists (up to "
                    "--wait x --max-waits s), then hold it during the run")
+    r.add_argument("--wallet-stop-file", metavar="FILE", help="with --wallet-lock and --live: while the run waits for the wallet, the key k "
+                   "creates this file to ask the other program to finish; that program must watch for it, and remove it when it starts again")
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")

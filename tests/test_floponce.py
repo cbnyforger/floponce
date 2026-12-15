@@ -33,6 +33,47 @@ def on_pty(cmd, keys=b"", delay=1.5, cwd=None, env=None, timeout=30, when=None):
         p.kill()
     os.close(m); return p.wait(), re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.decode(errors="replace"))    # without SGR/cursor codes
 
+LEADER = """import os, signal, subprocess, sys
+for x in (signal.SIGINT, signal.SIGQUIT): signal.signal(x, lambda *_: None)
+p = subprocess.Popen(sys.argv[2:], close_fds=True); f = os.fdopen(int(sys.argv[1]), "w"); print(p.pid, file=f, flush=True); print(p.wait(), file=f, flush=True)
+while True: signal.pause()"""
+class Term:
+    """A command on a 100x60 pseudo-terminal, which a test can read, type into and signal while it runs. Like a shell, its parent outlives it,
+    so the settings that it leaves the terminal with can be read."""
+    def __init__(self, cmd, env=None, **io_):
+        import fcntl, pty, struct, termios
+        self.m, self.sl = pty.openpty(); fcntl.ioctl(self.sl, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 100, 0, 0)); self.before = self.settings(); r, w = os.pipe()
+        def ctty(): os.setsid(); fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+        self.shell = subprocess.Popen([sys.executable, "-c", LEADER, str(w), *cmd], **dict(dict(stdin=self.sl, stdout=self.sl, stderr=self.sl), **io_),
+                                      env=dict(env or os.environ, TERM="xterm"), preexec_fn=ctty, pass_fds=(w,)); os.close(w)
+        self.info = os.fdopen(r); self.pid = int(self.info.readline()); self.raw, self.at = b"", 0
+    def settings(self):
+        import termios; x = termios.tcgetattr(self.sl); x[3] &= ~termios.PENDIN; return x      # PENDIN: the system's own note, not a setting
+    def cbreak(self): import termios; return not self.settings()[3] & (termios.ICANON | termios.ECHO) and bool(self.settings()[3] & termios.ISIG)
+    def text(self): return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", self.raw[self.at:].decode(errors="replace"))      # since the last type()
+    def read(self, t=0.05):
+        import select
+        while select.select([self.m], [], [], t)[0]: self.raw += os.read(self.m, 65536); t = 0
+    def until(self, what, timeout=20):
+        """Read until the text since the last type() matches, or a function returns true."""
+        t0 = time.time()
+        while not (what() if callable(what) else re.search(what, self.text())):
+            self.read()
+            if time.time() - t0 > timeout: self.close(); raise AssertionError(f"never saw {what!r} in ...{self.text()[-3000:]}")
+        return self.text()
+    def type(self, keys): self.read(); self.at = len(self.raw); os.write(self.m, keys)
+    def kill(self, sig): os.kill(self.pid, sig)
+    def close(self):
+        import signal
+        try: self.kill(signal.SIGKILL)
+        except ProcessLookupError: pass
+        self.shell.kill(); self.shell.wait(); [os.close(f) for f in (self.m, self.sl)]; self.info.close()
+    def end(self, timeout=20):
+        """-> (the command's exit code, the terminal's settings after it)"""
+        import select
+        self.until(lambda: select.select([self.info], [], [], 0)[0], timeout); rc = int(self.info.readline()); self.read(); after = self.settings(); self.close()
+        return rc, after
+
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         b = json.dumps(OFFERS).encode(); self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
@@ -369,6 +410,106 @@ class T(unittest.TestCase):
         self.assertIn("l0: done", self.run_tool("ok", "--wallet-lock", lock).stdout); self.assertEqual(self.status_row()["stop_reason"], "end of the job file")
         p = self.run_tool("ok", "--wallet-lock", os.path.join(self.d, "none", "w.lock")); self.assertIn("--wallet-lock: the folder", p.stderr)
 
+    # ---------- the keys of the live view: k asks for the wallet, c clears the LOG ----------
+    def term(self, *extra, mode="ok", **io_):
+        [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm", self.log) if os.path.exists(f) and not io_.pop("keep", False)]
+        return Term([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix,
+                     "--rpc", "http://127.0.0.1:9", "--gap", "0", "--live", *extra], dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log), **io_)
+    VIEWS = (("--plain",), ()) if HAVE_RICH else (("--plain",),)     # the stdlib view, then Rich
+    def test_k_asks_the_other_program_for_the_wallet(self):
+        lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line()
+        for extra in self.VIEWS:
+            os.mkdir(lock); t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, *extra)
+            s = t.until(r"k  ask for the wallet   +c  clear the log"); self.assertRegex(s, r"another program is using this wallet; starts when it finishes \(0:0\d\)")
+            self.assertFalse(os.path.exists(ask)); t.type(b"k")
+            s = t.until(r"k  asked for the wallet   +c  clear the log"); self.assertTrue(os.path.exists(ask))
+            first = re.search(r"asked for the wallet: the other program is finishing its sessions \(0:(\d\d)\)", s)[1]
+            Path(ask).write_text("theirs"); t.type(b"kK")             # a second press changes nothing
+            t.until(lambda: any(int(x) > int(first) + 1 for x in re.findall(r"finishing its sessions \(0:(\d\d)\)", t.text())))       # the count goes on
+            self.assertNotIn("another program is using", t.text()); self.assertEqual(Path(ask).read_text(), "theirs")
+            os.remove(ask); t.type(b""); t.until(r"k  ask for the wallet"); t.type(b"k"); t.until(r"k  asked for the wallet")      # it started again: ask again
+            self.assertEqual(self.calls(), []); self.assertNotIn("other.stop", t.raw.decode(errors="replace"))
+            self.assertNotIn("other.stop", "\n".join(sqlite3.connect(self.db).iterdump())); os.rmdir(lock)      # the other program is done
+            rc, after = t.end(); self.assertEqual((rc, after), (0, t.before)); self.assertEqual(self.states(), [("l0", "settled")])
+            self.assertTrue(os.path.exists(ask)); os.remove(ask)      # its file, never removed by the run
+    def test_a_wallet_asked_for_before_the_start_is_shown_as_asked_from_the_first_frame(self):
+        lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line()
+        for extra in self.VIEWS:
+            os.mkdir(lock); Path(ask).touch(); t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, *extra)
+            s = t.until(r"k  asked for the wallet   +c  clear the log"); self.assertRegex(s, r"asked for the wallet: the other program is finishing its sessions \(0:0[01]\)")
+            t.until(r"finishing its sessions \(0:0[2-9]\)"); self.assertNotIn("another program is using", t.text()); self.assertNotIn("ask for the wallet", t.text())
+            os.remove(ask); t.until(r"k  ask for the wallet"); self.assertIn("another program is using this wallet; starts when it finishes", t.text())      # it started again
+            os.rmdir(lock); self.assertEqual(t.end(), (0, t.before)); self.assertEqual(self.states(), [("l0", "settled")]); self.assertFalse(os.path.exists(ask))
+    def test_a_kill_in_a_session_leaves_the_wallet_folder(self):
+        """A plain kill reaches only the run. Its CLI goes on, and it signs with the wallet, so the folder must not be freed."""
+        import signal
+        lock = os.path.join(self.d, "w.lock"); self.one_line(); p = self.start_sleeping_run("--wallet-lock", lock)
+        cli = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]
+        p.send_signal(signal.SIGTERM); self.assertEqual(p.wait(20), -signal.SIGTERM); os.kill(int(cli), 0); self.assertTrue(os.path.isdir(lock))
+        os.kill(int(cli), signal.SIGKILL); p.communicate(timeout=20)
+        t = self.term("--wallet-lock", os.path.join(self.d, "w2.lock"), "--plain", mode="sleep"); t.until("IN SESSION"); t.kill(signal.SIGTERM)      # the same with the live view
+        self.assertEqual(t.end(), (-signal.SIGTERM, t.before)); self.assertTrue(os.path.isdir(os.path.join(self.d, "w2.lock")))
+    def test_k_does_nothing_without_a_stop_file_or_a_wait(self):
+        lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line(); os.mkdir(lock)
+        t = self.term("--wallet-lock", lock, "--plain"); s = t.until(r"c  clear the log"); self.assertNotIn("the wallet  ", s); t.type(b"k")
+        t.until(r"another program is using this wallet; starts when it finishes \(0:0[2-9]\)"); cpu = self.cpu(t.pid); time.sleep(1); self.assertLess(self.cpu(t.pid) - cpu, 0.5)
+        os.rmdir(lock); self.assertEqual(t.end()[0], 0)
+        t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, "--plain", mode="sleep"); t.until("IN SESSION"); t.type(b"k"); s = t.until(r"(?s)(TIME USED.*){3}")
+        self.assertNotRegex(s, "for the wallet"); t.type(b"\x03"); self.assertEqual(t.end()[0], 130); self.assertFalse(os.path.exists(ask))
+        os.mkdir(lock); os.chmod(self.d, 0o500)                       # the folder can't be written any more: say so, and go on waiting
+        try: keys = load_tool().Keys(ask); keys.ask.set(); self.assertEqual(keys.request(), "could not ask for the wallet (PermissionError); starts when the other program finishes")
+        finally: os.chmod(self.d, 0o700)
+        self.assertIsNone(load_tool().Keys(ask).request())
+    def cpu(self, pid):
+        m, s = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, env=dict(os.environ, LC_ALL="C")).stdout.strip().split(":")[-2:]; return int(m) * 60 + float(s)
+    def test_the_stop_file_option_is_checked_at_the_start(self):
+        lock = os.path.join(self.d, "w.lock")
+        for args, why in ((("--wallet-stop-file", lock), "needs --wallet-lock"), (("--wallet-lock", lock, "--wallet-stop-file", self.d), "--wallet-stop-file: it is a folder"),
+                          (("--wallet-lock", lock, "--wallet-stop-file", os.path.join(self.d, "none", "x")), "--wallet-stop-file: it is a folder, or the folder that")):
+            p = self.run_tool("ok", *args); self.assertEqual(p.returncode, 1); self.assertIn(why, p.stderr); self.assertFalse(os.path.exists(self.db))
+        self.one_line(); p = self.run_tool("ok", "--wallet-lock", lock, "--wallet-stop-file", os.path.join(self.d, "s")); self.assertEqual((p.returncode, self.states()), (0, [("l0", "settled")]))
+    def files(self): return {f: Path(f).read_bytes() for f in (self.db, self.db + "-wal") if os.path.exists(f)}
+    def test_c_clears_the_log_of_a_run_and_never_the_ledger(self):
+        for extra in self.VIEWS:
+            with open(self.jobs, "w") as f: f.write(json.dumps({"id": "l0", "prompt": "Summarise: " + "text " * 100}) + "\n")
+            [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]; self.run_tool("ok")
+            with open(self.jobs, "a") as f: f.write(json.dumps({"id": "l1", "prompt": "Summarise: " + "text " * 100}) + "\n")
+            t = self.term(*extra, mode="sleep", keep=True); t.until(r"(?s)LOG  from the ledger.*l1  opened on.*l0  settled.*c  clear the log"); before = self.files(); rows = list(sqlite3.connect(self.db).iterdump())
+            t.type(b"c"); s = t.until(r"(?s)log cleared on this screen; the ledger keeps every entry.*stop the run"); s = s[s.rindex("LOG  from the ledger"):]
+            self.assertNotIn("opened on", s.split("INFO")[0]); self.assertNotIn("l0  settled", s)
+            time.sleep(1.2); self.assertEqual(self.files(), before); self.assertEqual(list(sqlite3.connect(self.db).iterdump()), rows)       # byte for byte
+            t.type(b"\x03"); rc, after = t.end(); self.assertEqual((rc, after), (130, t.before)); self.assertEqual(self.states(), [("l0", "settled"), ("l1", "opening")])
+            n = len(self.calls()); self.run_tool("ok"); self.assertEqual((len(self.calls()), self.states()), (n, [("l0", "settled"), ("l1", "opening")]))      # still never paid twice
+    def test_c_clears_the_log_in_watch_and_never_the_ledger(self):
+        self.mixed_ledger(); before = self.ledger_bytes()
+        for extra in self.VIEWS:
+            t = Term([sys.executable, TOOL, "watch", "--db", self.db, *extra]); t.until(r"(?s)l2  opened on.*q  quit   +c  clear the log")
+            t.type(b"c"); s = t.until(r"(?s)log cleared on this screen.*q  quit"); self.assertNotIn("l2  opened on", s[s.rindex("LOG  "):])
+            t.type(b"q"); rc, after = t.end(); self.assertEqual((rc, after), (0, t.before)); self.assertEqual(self.ledger_bytes(), before)
+    def test_the_terminal_gets_its_settings_back(self):
+        import signal
+        lock = os.path.join(self.d, "w.lock"); self.one_line()
+        for extra in self.VIEWS:
+            t = self.term(*extra); self.assertEqual(t.end(), (0, t.before)); self.assertIn(b"\x1b[?25h", t.raw)                 # the normal end
+            for how, rc in (("ctrl-c", 130), ("error", 1), (signal.SIGTERM, -signal.SIGTERM), (signal.SIGHUP, -signal.SIGHUP), ("waiting", -signal.SIGTERM)):
+                if how == "waiting": os.mkdir(lock)
+                t = self.term(*extra, *(("--wallet-lock", lock) if how == "waiting" else ()), mode="sleep"); t.until("WAITING" if how == "waiting" else "IN SESSION"); t.until("clear the log")
+                self.assertTrue(t.cbreak(), how)                       # no echo, no Enter needed, and Ctrl-C still a signal
+                if how == "ctrl-c": t.type(b"\x03")
+                elif how == "error":                                  # the ledger breaks under the run
+                    c = sqlite3.connect(self.db); c.execute("DROP TABLE attempts"); c.close(); subprocess.run(["pkill", "-P", str(t.pid)])
+                else: t.kill(signal.SIGTERM if how == "waiting" else how)
+                self.assertEqual(t.end(), (rc, t.before), (extra, how)); self.assertIn(b"\x1b[?25h", t.raw, (extra, how))       # the settings, and the cursor
+                if how == "waiting": self.assertTrue(os.path.isdir(lock)); os.rmdir(lock)
+        for how, rc in ((b"q", 0), (b"\x03", 0), (signal.SIGTERM, -signal.SIGTERM)):
+            t = Term([sys.executable, TOOL, "watch", "--db", self.db, "--plain"]); t.until("clear the log"); self.assertTrue(t.cbreak())
+            t.type(how) if isinstance(how, bytes) else t.kill(how); self.assertEqual(t.end(), (rc, t.before), how)
+    def test_no_keys_without_a_terminal_to_type_in_or_in_the_background(self):
+        self.one_line(); t = self.term("--plain", stdin=subprocess.DEVNULL); s = t.until("DONE: end of the job file"); self.assertNotIn("clear the log", s); self.assertEqual(t.end(), (0, t.before))
+        cmd = [sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--live", "--plain"]
+        os.remove(self.db); t = Term(["bash", "-mc", '"$@" & wait $!', "bash", *cmd], dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log))     # touching the terminal would stop it
+        self.assertEqual(t.end(), (0, t.before)); self.assertEqual(self.states(), [("l0", "settled")])
+
     # ---------- `run` prints exactly what floponce 0.1 printed (unattended jobs parse it) ----------
     def seeded_run(self, d, mode, jobs, *extra, tool=TOOL):
         """One `run` with random seeded, so the miner picks match between versions."""
@@ -550,6 +691,51 @@ class V(unittest.TestCase):
                     for name in ("between", "offers", "wallet", "pool", "fee"):
                         b = self.text(self.state(name, lines=lines), w, h); at = (name, lines, w, h)
                         self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
+    def keyed(self, name, mode="live", lines=8, stop_file="x", asked=False, clear=False):
+        """view() with the keys of a terminal; clear: c was pressed on this very screen."""
+        k = self.f.Keys(stop_file); k.fd, k.asked = 0, asked; shown = {}; view = self.f.view
+        def capture(s, m): k.seen = s["attempts"]; clear and k.press("c"); return view(s, m, k)
+        with unittest.mock.patch.object(self.f, "view", capture): return self.state(name, mode, lines)
+    def test_the_footer_lists_the_keys_that_do_something_and_fits(self):
+        for name, (_, _, title) in self.STATES.items():
+            for mode in ("live", "watch"):
+                for asked in (False, True):
+                    for clear in (False, True):
+                        v = self.keyed(name, mode, asked=asked, clear=clear); wallet = name == "wallet" and mode == "live"
+                        self.assertEqual(v["key"], self.state(name, mode)["key"])                      # as before: the first key only
+                        self.assertEqual([k for k, _, _ in v["keys"]], (["k"] if wallet else []) + ["c"] if v["key"] else [])
+                        for w in (40, 46, 60, 68, 79, 99, 112, 200):
+                            for h in (16, 20, 23, 30, 40, 60, None):
+                                s = self.text(v, w, h); at = (name, mode, asked, clear, w, h)
+                                if w >= 60 and h: self.assertLessEqual(len(s), h, at)
+                                if not v["key"]: self.assertNotIn("clear the log", s[-1]); continue
+                                log = any(l.startswith("── LOG") for l in s); last = s[-1]; self.assertLessEqual(len(last), w, at); self.assertNotIn("…", last)
+                                self.assertTrue(last.startswith(f" {v['key'][0]}  {v['key'][1].split()[0]}"), at); self.assertEqual(" c  clear" in last, log, at)
+                                self.assertEqual((" k  asked" in last, " k  ask" in last), (wallet and asked, wallet), at)
+                                if w >= 68: self.assertEqual(f"{'asked' if asked else 'ask'} for the wallet" in last, wallet, at)
+                                if h is None or h >= 20: self.assertEqual(s[-3:-1], ["", ""], at)
+        self.assertEqual(self.keyed("wallet", stop_file=None)["keys"], [("c", "clear the log", True)])
+        self.assertEqual(self.keyed("wallet", asked=True)["keys"][0], ("k", "asked for the wallet", False))
+        chip = lambda asked: next(st for t, st in self.f.screen(self.keyed("wallet", asked=asked), 112)[-1] if t == " k "); self.assertEqual((chip(False), chip(True)), ("chip", "grey"))
+    def test_a_cleared_log_hides_what_was_there_and_shows_what_comes(self):
+        st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=190, line="b", miner="5MinerAb", cap=20, tries=3, duration=1200, model="qwen/qwen3-14b",
+                  lines=json.dumps([{"id": x, "guard": None} for x in "abcdefgh"]))
+        a, b = dict(line="a"), dict(line="b", state="opening", end_ts=None, ts=170); k = self.f.Keys(); k.fd = 0
+        see = lambda *atts: self.f.view(self.snap(atts, st, live="LIVE"), "live", k)
+        v = see(a, b); self.assertEqual((len(v["log"]), v["log_cleared"]), (3, None)); k.seen = self.snap([a, b])["attempts"]; k.press("c")
+        v = see(a, b); self.assertEqual(v["log"], []); self.assertRegex(v["log_cleared"], r"^\d\d:\d\d:\d\d$")
+        self.assertEqual(self.f.doing(v)[0], "IN SESSION"); self.assertEqual([r["state"] for r in v["rows"][:2]], ["in session", "settled"]); self.assertEqual(v["metrics"][0][1], "1.0 FLOP")
+        done = dict(b, state="settled", end_ts=180); v = see(a, done); self.assertEqual([(l, x.split(",")[0]) for _, l, x in v["log"]], [("b", "settled")])      # ended after the press: new
+        more = [dict(line=x, ts=200 + i, end_ts=210 + i) for i, x in enumerate("cdefgh")]
+        log = lambda v, h=80: (lambda s: s[next(i for i, l in enumerate(s) if l.startswith("── LOG")) + 1:next(i for i, l in enumerate(s) if l.startswith("── INFO"))])(self.text(v, 112, h))
+        for n, rows in ((0, 2), (1, 4), (2, 5), (6, 5)):                # no blank rows but the two between panels; the note goes once five newer entries are there
+            got = log(see(a, done, *more[:n])); self.assertEqual((len(got), got[rows:], "" in got[:rows]), (rows + 2, ["", ""], False), n)
+            self.assertEqual([i for i, l in enumerate(got) if "log cleared on this screen; the ledger keeps every entry" in l], [rows - 1] if n < 2 else [], n)
+        for name in self.STATES:                                      # nothing above the LOG moves
+            for w in (60, 100, 112, 200):
+                for h in (23, 30, 40, 48, 52, 60, None):
+                    s, c = self.text(self.keyed(name), w, h), self.text(self.keyed(name, clear=True), w, h); top = next((i for i, l in enumerate(s) if l.startswith("── LOG")), len(s))
+                    self.assertEqual(s[:top], c[:top], (name, w, h)); self.assertLessEqual(len(c), len(s))
     def test_between_sessions_says_how_the_last_one_ended(self):
         for w, h in ((60, 30), (112, 60)):
             t = "\n".join(self.text(self.state("between"), w, h))
