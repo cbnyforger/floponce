@@ -25,6 +25,7 @@ UA = "floponce/0.1 (+https://github.com/cbnyforger/floponce)"
 DEFAULT_RPC = "https://testnet.flop.network"
 EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
 LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
+ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
 
 def fee_multiplier(rpc):
@@ -156,8 +157,8 @@ def stop_group(p, grace=10):
         while send(0) and time.monotonic() < end: time.sleep(.1)
     finally: send(signal.SIGKILL)
 
-# The CLI names the channel only when it exits. Until then the run asks the public explorer, for the link in the live view and for a
-# line that ends up held. The id is only a label: what is paid, held or tried again never depends on it, only on what the CLI says.
+# The CLI names the channel only when it exits. Until then the run asks the public explorer, for the link in the live view, for a line
+# that ends up held, and for a CLI that fails without naming a channel: if there is one, the line is held, not tried again.
 def channel_url(ch):
     """The session's page on the explorer; None for anything that isn't a channel id."""
     return f"{EXPLORER}/channels/{ch}" if isinstance(ch, str) and re.fullmatch(r"0x[0-9a-f]{64}", ch) else None
@@ -167,29 +168,61 @@ def own_address(keystore):
         with open(keystore) as f: me = json.load(f)["address"]
         return me if isinstance(me, str) and me else None
     except Exception: return None
-def find_channel(path, aid, miner, me, since, over):
-    """Ask which channels this miner has, pick the newest that this wallet opened after `since`, and save its id with attempt `aid`.
-    The request names only the miner; the wallet's address is compared here."""
-    t0 = time.monotonic()
-    for at in LOOK_AT:
-        if over.wait(max(0, t0 + at - time.monotonic())): return
+def within(limit, f):
+    """f()'s result if it has one in `limit` s, else TimeoutError, whatever it waits for: a socket's timeout ends neither a slow DNS
+    lookup nor an answer that trickles in. What f() still finds out later goes nowhere."""
+    if limit <= 0: raise TimeoutError
+    box = []
+    def work():
+        try: box.append((f(), None))
+        except Exception as e: box.append((None, e))
+    t = threading.Thread(target=work, daemon=True); t.start(); t.join(limit)
+    if not box: raise TimeoutError
+    if box[0][1]: raise box[0][1]
+    return box[0][0]
+def channels(miner, until):
+    """The newest channels of a miner, from the explorer. The request names only the miner."""
+    req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?limit=100&miner={urllib.parse.quote(miner, safe='')}", headers={"User-Agent": UA.split()[0]})
+    with urllib.request.urlopen(req, timeout=max(.1, until - time.monotonic())) as r:
+        body = b""
+        while piece := r.read1(65536):
+            body += piece
+            if time.monotonic() > until or len(body) > 4_000_000: raise TimeoutError
+    return [x for x in json.loads(body)["data"] if x.get("miner") == miner and isinstance(x.get("openedAt"), (int, float))]
+class Lookup:
+    """Learns the channel of one attempt while its session runs, in a thread, and saves the id with the attempt. Without an address
+    (`me`) it does nothing. No answer, or a wrong one, is the same as no lookup."""
+    def __init__(self, path, aid, miner, me):
+        self.path, self.aid, self.miner, self.me, self.since = path, aid, miner, me, now()
+        self.over, self.until, self.t = threading.Event(), None, None
+        if not me: return
+        try: t = threading.Thread(target=self.run, daemon=True); t.start(); self.t = t
+        except Exception: pass                             # the session goes on without it
+    def run(self):
+        t0 = time.monotonic()
+        for at in (*LOOK_AT, None):
+            over = self.over.wait(None if at is None else max(0, t0 + at - time.monotonic()))
+            if over and not self.until: return
+            if self.ask(self.until if over else time.monotonic() + ASK) or over: return
+    def ask(self, until):
+        """Find the first channel that this wallet opened with this miner since the attempt began, and save it with the attempt. -> whether
+        that is done. The wallet's address is compared here. After `until` nothing is written."""
         try:
-            req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?limit=100&miner={urllib.parse.quote(miner, safe='')}", headers={"User-Agent": UA.split()[0]})
-            with urllib.request.urlopen(req, timeout=10) as r: rows = json.loads(r.read(4_000_000))["data"]
-            mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == me and x.get("miner") == miner and channel_url(x.get("channelId"))
-                    and isinstance(x.get("openedAt"), (int, float)) and x["openedAt"] >= since * 1000]
-            if not mine or over.is_set(): continue
-            c = sqlite3.connect(path, isolation_level=None, timeout=5)
-            try: c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (max(mine)[1], aid)); return
+            rows = within(until - time.monotonic(), lambda: channels(self.miner, until)); c = sqlite3.connect(self.path, isolation_level=None, timeout=1)
+            try:
+                others = {ch for ch, in c.execute("SELECT channel FROM attempts WHERE id != ?", (self.aid,))}      # whatever this computer's clock says
+                mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == self.me and channel_url(x.get("channelId"))
+                        and x["channelId"] not in others and x["openedAt"] >= self.since * 1000]
+                if not mine or time.monotonic() > until: return False
+                return c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], self.aid)).rowcount > 0      # a later one is another open
             finally: c.close()
-        except Exception: pass                             # no link then; the next question may work
-def look_up(path, aid, miner, me):
-    """Start find_channel() beside a session. -> the event that ends it. Nothing here stops or delays the session."""
-    over = threading.Event()
-    if me:
-        try: threading.Thread(target=find_channel, args=(path, aid, miner, me, now(), over), daemon=True).start()
-        except Exception: pass
-    return over
+        except Exception: return False
+    def end(self, failed):
+        """The CLI is done. If it failed without naming a channel, ask once more. One deadline holds for that question and for one that is
+        still under way, so the thread has written its answer, or never will, before the line is stored and can be tried again."""
+        if failed: self.until = time.monotonic() + ASK
+        self.over.set()
+        if failed and self.t: self.t.join(LAST_LOOK)
 
 def run_session(a, o, prompt, max_tokens):
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
@@ -398,18 +431,20 @@ def cmd_run(a):
                 log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"],
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
-                over = look_up(a.db, aid, o["miner"], me)
-                try: r = run_session(a, o, j["prompt"], mt)
-                finally: over.set()
-                end = now(); why = None
+                look = Lookup(a.db, aid, o["miner"], me); lost = False
+                try: r = run_session(a, o, j["prompt"], mt); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
+                finally: look.end(lost)
+                why = None
                 if r["state"] == "settled":                        # checked before the UPDATE so the verdict is stored with it
                     try: why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
                     except Exception as e: why = f"reply check failed ({type(e).__name__})"
-                # the CLI's channel, else the one the explorer named; none if nothing was opened
-                c.execute("UPDATE attempts SET state=?, channel=CASE ? WHEN 'noffer' THEN NULL ELSE COALESCE(?, channel) END, settle_tx=?, reply=?, "
-                          "detail=?, end_ts=?, completion_tokens=?, finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
-                          (r["state"], r["state"], r.get("channel"), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
-                           r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
+                with c:                                            # commits, or rolls back if it fails
+                    c.execute("BEGIN IMMEDIATE"); seen = c.execute("SELECT channel FROM attempts WHERE id=?", (aid,)).fetchone()[0]      # by the explorer
+                    if lost and seen: r = dict(state="unknown", detail=f"the CLI named no channel, but the explorer shows one: {r.get('detail')}"[:300])
+                    c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=?, end_ts=?, completion_tokens=?, "
+                              "finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
+                              (r["state"], r.get("channel") or (seen if r["state"] != "noffer" else None), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
+                               r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
                 log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}", in_view=r["state"] == "settled")

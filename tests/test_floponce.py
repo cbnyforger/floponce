@@ -596,17 +596,22 @@ class Explorer(http.server.BaseHTTPRequestHandler):
         self.server.asked.append((self.path, str(self.headers))); kind = self.server.kind; miner = self.path.split("miner=")[-1]; t = int(time.time() * 1000)
         row = lambda agent, ch, at, m=miner: dict(agent=agent, miner=m, channelId=ch, openedAt=at, status="open")
         rows = [row("5SomebodyElse", "0x" + "1" * 64, t + 9000), row(ME, "0x" + "2" * 64, t - 60000), row(ME, "0x" + "3" * 64, t + 9000, "5OtherMiner"), row(ME, "0x4\x1b]8;;", t + 9000),
-                row(ME, "0x" + "5" * 64, None), row(ME, "0x" + "6" * 64, t - 50), row(ME, SEEN, t)]
-        if kind == "hangs": time.sleep(6)
+                row(ME, "0x" + "5" * 64, None), row(ME, SEEN, t - 50), row(ME, "0x" + "6" * 64, t)]
+        if kind == "late" and len(self.server.asked) < 2: rows = rows[:5]
+        how, _, s = kind.partition(":"); time.sleep(6 if kind == "hangs" else float(s) if how == "slow" else 0)
         body = {"garbage": "<html>", "list": "[1]", "odd": json.dumps({"data": [None, 7]}), "none": json.dumps({"data": rows[:5]})}.get(kind, json.dumps({"data": rows}))
-        try: self.send_response(500 if kind == "error" else 200); self.end_headers(); self.wfile.write(body.encode())
+        try:
+            if kind == "headers": [(self.wfile.write(x.encode()), self.wfile.flush(), time.sleep(.2)) for x in "HTTP/1.0 200 OK\r\nX-Slow: " + "x" * 20]; return
+            self.send_response(500 if kind == "error" else 200); self.end_headers(); body = body.encode(); n = len(body) // 10 + 1
+            if kind == "trickle": [(self.wfile.write(body[i:i + 1]), self.wfile.flush(), time.sleep(.2)) for i in range(25)]; return
+            for i in range(0, len(body), n): self.wfile.write(body[i:i + n]); self.wfile.flush(); time.sleep(float(s) / 10 if how == "drip" else 0)      # never silent for long
         except OSError: pass                              # the run was over first
     def log_message(self, *a): pass
 
 # `run` with another explorer, its questions after .1 s, and a time limit of a few seconds for the CLI
 EXPLORED = """import importlib.util, random, sys
 s = importlib.util.spec_from_file_location("floponce", sys.argv[1]); f = importlib.util.module_from_spec(s); s.loader.exec_module(f); random.seed(7)
-f.EXPLORER, f.LOOK_AT, limit, run = sys.argv[2], (.1, .2, .3), float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _: run(cmd, limit)
+f.EXPLORER, f.LOOK_AT, f.ASK, f.LAST_LOOK, limit, run = sys.argv[2], (.1,), 1.6, 2, float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _: run(cmd, limit)
 sys.argv = sys.argv[3:]; f.main()"""
 class E(unittest.TestCase):
     """The channel of the session that runs, from the block explorer."""
@@ -640,22 +645,76 @@ class E(unittest.TestCase):
         for _ in range(100):
             if os.path.exists(self.db) and os.path.exists(self.log) and (r := self.rows()) and r[0][1]: break
             time.sleep(.05)
-        self.assertEqual(self.rows(), [("opening", SEEN)]); self.assertIsNone(p.poll())                   # of the seven channels in the answer, this run's newest
+        self.assertEqual(self.rows(), [("opening", SEEN)]); self.assertIsNone(p.poll())                   # of the seven channels in the answer, the first one that this run opened
         p.communicate(timeout=20); self.assertEqual(self.rows(), [("settled", "0xabc")])                   # the CLI has the last word
         (path, headers), = self.ex.asked; self.assertEqual(path, f"/api/compute-channels?limit=100&miner={self.calls()[0]}")          # one question, about the miner
         for private in (ME, "SECRET", "key.json", "Summarise"): self.assertNotIn(private, path + headers)
         self.assertIn("User-Agent: floponce/0.1\n", headers)
-    def test_an_early_channel_changes_no_decision(self):
-        """Each outcome of the CLI, with and without the explorer's id: the same output, states, sessions and work keys, now and in the next run."""
-        for mode, limit, ch, states in (("ok", 20, "0xabc", ["settled"]), ("short", 20, "0xabc", ["settled"]), ("fail", 20, SEEN, ["failed"] * 3), ("nooffer", 20, None, ["noffer"] * 2), ("fee", 20, None, ["noffer"] * 2),
-                                        ("unknown", 20, "0x123", ["unknown"]), ("errchannel", 20, "0x" + "9" * 64, ["unknown"]), ("sleep", .8, SEEN, ["unknown"])):
+    FAILS = (("fail", ["failed"] * 3), ("nooffer", ["noffer"] * 2), ("fee", ["noffer"] * 2))          # what the CLI says without naming a channel, and what the run does then
+    HELD = [("unknown", SEEN)]
+    def test_the_explorer_changes_nothing_when_the_cli_names_the_channel_or_is_stopped(self):
+        """With and without the explorer's id: the same output, states, sessions and work keys, now and in the next run."""
+        for mode, limit, ch, state in (("ok", 20, "0xabc", "settled"), ("short", 20, "0xabc", "settled"), ("unknown", 20, "0x123", "unknown"), ("errchannel", 20, "0x" + "9" * 64, "unknown"), ("sleep", .8, SEEN, "unknown")):
             got = []
             for extra in ((), ("--no-explorer",)):
-                self.new(); self.ex.asked.clear(); first = self.run_(mode, *extra, limit=limit); rows = self.rows(); self.assertEqual([s for s, _ in rows], states, mode)
-                self.assertEqual({c for _, c in rows}, {ch if not extra or ch != SEEN else None}, (mode, extra)); self.assertEqual(len(self.ex.asked), 0 if extra else len(states))
+                self.new(); self.ex.asked.clear(); first = self.run_(mode, *extra, limit=limit); self.assertEqual(self.rows(), [(state, ch if not extra or ch != SEEN else None)], (mode, extra)); self.assertEqual(len(self.ex.asked), 0 if extra else 1)
                 got.append((first, self.rows(self.reg, "key, state"), len(self.calls()), self.run_("ok", "--no-explorer", wait=0), [s for s, _ in self.rows()], len(self.calls()), self.rows(self.reg, "key, state")))
             self.assertEqual(*got, mode)
         self.assertEqual([s for s, _ in self.rows()], ["unknown"])                                          # the last one was held in the second run as well
+    def test_a_failure_is_held_if_the_explorer_shows_its_channel(self):
+        """The CLI names no channel, but there is one: paying again could pay twice. Found during the session, or only when asked again after it."""
+        for kind, wait in (("ok", .5), ("late", .5), ("ok", 0)):
+            self.new(); self.ex.asked.clear(); self.ex.kind = kind; rc, out, _ = self.run_("fail", wait=wait); at = (kind, wait); self.assertEqual((rc, self.rows()), (0, self.HELD), at); self.assertEqual(len(self.calls()), 1, at)
+            self.assertIn("l0: unknown the CLI named no channel, but the explorer shows one: boom", out); self.assertEqual(self.rows(self.reg, "key, state"), [("k#1", "unknown")], at)
+            self.run_("ok", wait=0); self.assertEqual((self.rows(), len(self.calls())), (self.HELD, 1), at)        # held in the next run too, until resolve
+        self.assertIn(f"HELD l0: channel {SEEN}: the CLI named no channel", self.tool("status"))
+    def test_an_answer_just_before_the_deadline_holds_and_a_slower_one_does_nothing(self):
+        """One question has 1.6 s here (ASK), all included."""
+        for kind, rows in (("slow:1.2", self.HELD), ("drip:1.2", self.HELD), ("slow:1.9", None), ("drip:2.5", None), ("trickle", None), ("headers", None)):
+            self.new(); self.ex.kind = kind; t0 = time.monotonic(); rc, out, _ = self.run_("fail", "--tries", "2", wait=0); took = time.monotonic() - t0; rows = rows or [("failed", None)] * 2
+            self.assertEqual((rc, self.rows(), len(self.calls()), self.rows(self.reg, "key, state")), (0, rows, len(rows), [("k#1", "unknown")] if rows == self.HELD else []), (kind, out)); self.assertLess(took, 1.9 * len(rows) + 1, kind)
+            if rows == self.HELD: self.ex.kind = "ok"; self.run_("ok", wait=0); self.assertEqual((self.rows(), len(self.calls())), (rows, 1), kind)        # and it stays held
+    def test_the_lookup_is_over_before_the_line_can_be_tried_again(self):
+        """Whatever the question waits for, and even if one was under way when the CLI failed: its thread ends in time, and nothing is written later."""
+        f = load_tool(); c = f.db(self.db); real = f.urllib.request.urlopen
+        def dns(*a, **k): time.sleep(2.5); return real(*a, **k)                                              # no timeout ends a slow DNS lookup
+        for kind, opener, before in (("trickle", real, 0), ("headers", real, 0), ("hangs", real, 0), ("ok", dns, 0), ("slow:1.5", real, 1), ("none", real, 1), ("trickle", real, 1), ("ok", dns, 1)):
+            self.ex.kind = kind; self.ex.asked.clear(); at = (kind, before); aid = c.execute("INSERT INTO attempts(line, miner, state) VALUES('a', '5Miner0', 'opening')").lastrowid
+            with unittest.mock.patch.multiple(f, EXPLORER=self.url, ASK=1, LAST_LOOK=1.5, LOOK_AT=(0,) if before else (60,)), unittest.mock.patch.object(f.urllib.request, "urlopen", opener):
+                look = f.Lookup(self.db, aid, "5Miner0", ME); look.since -= 5; time.sleep(.6 if before else 0); t0 = time.monotonic(); look.end(True); took = time.monotonic() - t0
+                self.assertFalse(look.t.is_alive(), at); self.assertLess(took, 1.3, at); c.execute("UPDATE attempts SET state='failed' WHERE id=?", (aid,)); time.sleep(2 if opener is dns else .6)
+            self.assertEqual(c.execute("SELECT state, channel FROM attempts WHERE id=?", (aid,)).fetchone(), ("failed", None), at); c.execute("DELETE FROM attempts")
+    def test_the_lookup_writes_only_to_an_open_attempt(self):
+        f = load_tool(); c = f.db(self.db)
+        with unittest.mock.patch.object(f, "EXPLORER", self.url): look = f.Lookup(self.db, 1, "5Miner0", ME); look.end(False); look.t.join(5); time.sleep(.2); self.assertEqual((look.t.is_alive(), self.ex.asked), (False, []))      # nothing failed: no question
+        with unittest.mock.patch.object(f, "EXPLORER", self.url):
+            for state, ch, want in (("opening", None, SEEN), ("opening", "0x1", "0x1"), ("failed", None, None), ("settled", None, None), ("noffer", None, None), ("unknown", None, None)):
+                aid = c.execute("INSERT INTO attempts(line, miner, state, channel) VALUES('a', '5Miner0', ?, ?)", (state, ch)).lastrowid; look = f.Lookup(self.db, aid, "5Miner0", None); look.me = ME; look.since -= 1
+                self.assertEqual(look.ask(time.monotonic() + 5), want == SEEN, state); self.assertEqual(c.execute("SELECT state, channel FROM attempts WHERE id=?", (aid,)).fetchone(), (state, want)); c.execute("DELETE FROM attempts")
+            aid = c.execute("INSERT INTO attempts(line, miner, state) VALUES('a', '5Miner0', 'opening')").lastrowid; look = f.Lookup(self.db, aid, "5Miner0", None); look.me = ME
+            with unittest.mock.patch.object(f, "within", lambda limit, g: (time.sleep(limit + .1), g())[1]), unittest.mock.patch.object(f, "channels", lambda m, until: [dict(agent=ME, miner=m, channelId=SEEN, openedAt=time.time() * 1000)]): self.assertFalse(look.ask(time.monotonic() + .2))
+            self.assertEqual(c.execute("SELECT channel FROM attempts").fetchall(), [(None,)])                 # checked once more right before it writes
+    def test_a_refused_open_is_not_held_and_adds_no_wait(self):
+        for mode, states in self.FAILS[1:]:
+            for kind, wait in (("ok", .4), ("ok", 0), ("hangs", 0), ("hangs", .4)):
+                self.new(); self.ex.asked.clear(); self.ex.kind = kind; t0 = time.monotonic(); self.run_(mode, wait=wait); took = time.monotonic() - t0; at = (mode, kind, wait)
+                self.assertEqual(self.rows(), [(s, None) for s in states], at); self.assertEqual(len(self.calls()), 2); self.assertEqual(self.rows(self.reg, "key, state"), []); self.assertLess(took, 2 * wait + 1.5, at)
+    def test_only_a_channel_of_this_attempt_holds_a_line(self):
+        """Another buyer's, an older one, another miner's, one without a time, and one that this ledger has for another attempt."""
+        for mode, states in self.FAILS:
+            self.new(); self.ex.kind = "none"; self.run_(mode, wait=.3); self.assertEqual(self.rows(), [(s, None) for s in states], mode); self.assertEqual(len(self.calls()), len(states))
+        self.new(); self.ex.kind = "ok"; self.assertEqual(self.run_("ok", "--dry-run")[0], 0); c = sqlite3.connect(self.db)
+        for i, ch in enumerate((SEEN, "0x" + "6" * 64)): c.execute("INSERT INTO attempts(line, ts, miner, state, channel) VALUES(?, 1, '5Miner0', 'settled', ?)", (f"before-{i}", ch))
+        c.commit(); c.close(); self.run_("fail"); self.assertEqual(self.rows()[2:], [("failed", None)] * 3)
+    def test_without_an_answer_a_failure_is_what_it_was(self):
+        for mode, states in self.FAILS:
+            want = None
+            for kind in ("off", "none", "error", "garbage", "list", "odd", "gone", "hangs"):
+                self.new(); self.ex.kind = kind; t0 = time.monotonic(); got = self.run_(mode, *(["--no-explorer"] if kind == "off" else []), wait=.2, url="http://127.0.0.1:9" if kind == "gone" else None); took = time.monotonic() - t0
+                got += (self.rows(), self.rows(self.reg, "key, state"), len(self.calls())); want = want or got; self.assertEqual(got, want, (mode, kind)); self.assertEqual(self.rows(), [(s, None) for s in states])
+                self.assertLess(took, 4 + 2 * len(states), (mode, kind))                                    # LAST_LOOK (2 s here) is the longest that a failure waits
+    def test_a_slow_explorer_never_delays_a_session_that_did_not_fail(self):
+        self.ex.kind = "hangs"; t0 = time.monotonic(); self.run_("ok", wait=.5); self.assertLess(time.monotonic() - t0, 2.4); self.assertEqual(self.rows(), [("settled", "0xabc")])
     def test_a_held_line_keeps_the_channel(self):
         p = self.start("sleep")
         for _ in range(100):
@@ -670,11 +729,6 @@ class E(unittest.TestCase):
         for extra, key in ((("--no-explorer",), None), (("--dry-run",), None), ((), "no file"), ((), "{}"), ((), "not json"), ((), '{"address": 7}'), ((), '["address"]')):
             self.new(); os.remove(self.key) if key == "no file" else key and Path(self.key).write_text(key)
             rc, out, _ = self.run_("ok", *extra); self.assertEqual((rc, self.ex.asked), (0, []), (extra, key)); self.assertEqual([s for s, _ in self.rows()], [] if "--dry-run" in extra else ["settled"])
-    def test_an_explorer_that_fails_changes_and_delays_nothing(self):
-        want = None
-        for kind in ("ok", "none", "error", "garbage", "list", "odd", "hangs", "gone"):
-            self.new(); self.ex.kind = kind; t0 = time.monotonic(); got = self.run_("fail", "--tries", "1", url="http://127.0.0.1:9" if kind == "gone" else None); took = time.monotonic() - t0
-            self.assertLess(took, 5, kind); want = want or got; self.assertEqual(got, want, kind); self.assertEqual(self.rows(), [("failed", SEEN if kind == "ok" else None)], kind)
 
 class V(unittest.TestCase):
     """The view model and helpers, in process."""

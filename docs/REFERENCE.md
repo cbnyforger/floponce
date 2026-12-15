@@ -98,9 +98,11 @@ prompts or replies. Pick keys that change when the work should be bought again (
   from each indexer.
 - During a session the run also asks the public block explorer (testnet.flopscan.io) for the miner's newest channels, up to
   five times in the first five minutes, and picks the one your wallet opened. The request names the miner, not your wallet:
-  the run compares the answer with the public address in your keystore file. The id is only a label, for the link in the live
-  view and for a line that ends up held; it never decides whether a line counts as paid, held or failed. If the explorer
-  doesn't answer, nothing else changes. `--no-explorer` turns it off.
+  the run compares the answer with the public address in your keystore file. The id is for the link in the live view and for a
+  line that ends up held. If the CLI fails without naming a channel, the run asks once more (10 s at most): if your wallet did
+  open one with that miner since the attempt began, the line is **held**, not tried again, so it can't be paid twice. Without
+  an answer in that time the line counts as failed, as it does with `--no-explorer`, which turns the questions off. After a
+  refused open there is no such question.
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
 - If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
   folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
