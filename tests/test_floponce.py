@@ -368,7 +368,7 @@ class T(unittest.TestCase):
                 time.sleep(1.5); seen.append(self.calls()); os.rmdir(lock)      # the view redraws once a second
             t = threading.Thread(target=free); t.start(); rc, out = self.live_run("ok", "--wallet-lock", lock, *extra); t.join()
             self.assertEqual((rc, seen), (0, [[]])); self.assertEqual(self.states(), [("l0", "settled")])      # nothing opened while it waited
-            self.assertRegex(out, r"another program is using this wallet; starts when it finishes \(0:0\d\)"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
+            self.assertRegex(out, r"WAITING: another program is using this wallet; starts when it finishes \((◷ )?0:0\d\) -*─*[+╮]"); self.assertRegex(out, r"l0\s+\S\s+waiting"); self.assertNotIn("w.lock", out)
             self.assertFalse(os.path.exists(lock))
     def test_the_wallet_wait_is_printed_only_without_the_live_view(self):
         line = r"\d\d:\d\d:\d\d the wallet is in use by another program; waiting up to 0:03"; lock = os.path.join(self.d, "w.lock"); os.mkdir(lock); self.one_line()
@@ -420,13 +420,12 @@ class T(unittest.TestCase):
         lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line()
         for extra in self.VIEWS:
             os.mkdir(lock); t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, *extra)
-            s = t.until(r"k  ask for the wallet   +c  clear the log"); self.assertRegex(s, r"another program is using this wallet; starts when it finishes \(0:0\d\)")
+            s = t.until(r"k  ask for the wallet   +c  clear the log"); self.assertRegex(s, r"another program is using this wallet; starts when it finishes \((◷ )?0:0\d\)"); self.assertIn("k asks the other program to finish", s)
             self.assertFalse(os.path.exists(ask)); t.type(b"k")
             s = t.until(r"k  asked for the wallet   +c  clear the log"); self.assertTrue(os.path.exists(ask))
-            first = re.search(r"asked for the wallet: the other program is finishing its sessions \(0:(\d\d)\)", s)[1]
-            Path(ask).write_text("theirs"); t.type(b"kK")             # a second press changes nothing
-            t.until(lambda: any(int(x) > int(first) + 1 for x in re.findall(r"finishing its sessions \(0:(\d\d)\)", t.text())))       # the count goes on
-            self.assertNotIn("another program is using", t.text()); self.assertEqual(Path(ask).read_text(), "theirs")
+            self.assertRegex(s, r"asked the other program at \d\d:\d\d:\d\d; it is finishing its sessions"); count = lambda: [int(x) for x in re.findall(r"finishes \((?:◷ )?0:(\d\d)\)", t.text())]
+            first = count()[-1]; Path(ask).write_text("theirs"); t.type(b"kK"); t.until(lambda: max(count(), default=0) > first + 1)      # a second press changes nothing, and the count goes on
+            self.assertNotIn("k asks", t.text()); self.assertEqual(Path(ask).read_text(), "theirs")
             os.remove(ask); t.type(b""); t.until(r"k  ask for the wallet"); t.type(b"k"); t.until(r"k  asked for the wallet")      # it started again: ask again
             self.assertEqual(self.calls(), []); self.assertNotIn("other.stop", t.raw.decode(errors="replace"))
             self.assertNotIn("other.stop", "\n".join(sqlite3.connect(self.db).iterdump())); os.rmdir(lock)      # the other program is done
@@ -436,9 +435,10 @@ class T(unittest.TestCase):
         lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line()
         for extra in self.VIEWS:
             os.mkdir(lock); Path(ask).touch(); t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, *extra)
-            s = t.until(r"k  asked for the wallet   +c  clear the log"); self.assertRegex(s, r"asked for the wallet: the other program is finishing its sessions \(0:0[01]\)")
-            t.until(r"finishing its sessions \(0:0[2-9]\)"); self.assertNotIn("another program is using", t.text()); self.assertNotIn("ask for the wallet", t.text())
-            os.remove(ask); t.until(r"k  ask for the wallet"); self.assertIn("another program is using this wallet; starts when it finishes", t.text())      # it started again
+            s = t.until(r"k  asked for the wallet   +c  clear the log"); self.assertRegex(s, r"finishes \((◷ )?0:0[01]\)"); at = time.strftime("%H:%M:%S", time.localtime(os.stat(ask).st_mtime))
+            self.assertIn(f"asked the other program at {at}; it is finishing its sessions", s)        # when that program was asked, whoever did it
+            t.until(r"finishes \((◷ )?0:0[2-9]\)"); self.assertNotIn("k asks", t.text()); self.assertNotIn("ask for the wallet", t.text())
+            os.remove(ask); t.until(r"k  ask for the wallet"); self.assertIn("k asks the other program to finish", t.text())      # it started again
             os.rmdir(lock); self.assertEqual(t.end(), (0, t.before)); self.assertEqual(self.states(), [("l0", "settled")]); self.assertFalse(os.path.exists(ask))
     def test_a_kill_in_a_session_leaves_the_wallet_folder(self):
         """A plain kill reaches only the run. Its CLI goes on, and it signs with the wallet, so the folder must not be freed."""
@@ -452,12 +452,12 @@ class T(unittest.TestCase):
     def test_k_does_nothing_without_a_stop_file_or_a_wait(self):
         lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line(); os.mkdir(lock)
         t = self.term("--wallet-lock", lock, "--plain"); s = t.until(r"c  clear the log"); self.assertNotIn("the wallet  ", s); t.type(b"k")
-        t.until(r"another program is using this wallet; starts when it finishes \(0:0[2-9]\)"); cpu = self.cpu(t.pid); time.sleep(1); self.assertLess(self.cpu(t.pid) - cpu, 0.5)
+        self.assertNotIn("k asks", t.until(r"another program is using this wallet; starts when it finishes \(0:0[2-9]\)")); cpu = self.cpu(t.pid); time.sleep(1); self.assertLess(self.cpu(t.pid) - cpu, 0.5)
         os.rmdir(lock); self.assertEqual(t.end()[0], 0)
         t = self.term("--wallet-lock", lock, "--wallet-stop-file", ask, "--plain", mode="sleep"); t.until("IN SESSION"); t.type(b"k"); s = t.until(r"(?s)(TIME USED.*){3}")
         self.assertNotRegex(s, "for the wallet"); t.type(b"\x03"); self.assertEqual(t.end()[0], 130); self.assertFalse(os.path.exists(ask))
         os.mkdir(lock); os.chmod(self.d, 0o500)                       # the folder can't be written any more: say so, and go on waiting
-        try: keys = load_tool().Keys(ask); keys.ask.set(); self.assertEqual(keys.request(), "could not ask for the wallet (PermissionError); starts when the other program finishes")
+        try: keys = load_tool().Keys(ask); keys.ask.set(); self.assertEqual(keys.request(), "could not ask the other program (PermissionError)")
         finally: os.chmod(self.d, 0o700)
         self.assertIsNone(load_tool().Keys(ask).request())
     def cpu(self, pid):
@@ -647,21 +647,21 @@ class V(unittest.TestCase):
             for mode, badge in (("live", "PAID RUN"), ("watch", "READ-ONLY: SPENDS NOTHING")):
                 v = self.state(name, mode); out = "\n".join(self.text(v)); squeezed = " ".join(out.split())
                 self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry")
-                self.assertIn(f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
+                self.assertIn("╭─  WAITING: another program is using this wallet; starts when it finishes (◷ 1:24) ─" if name == "wallet" else f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
                 want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())]
                 want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [x for m in v["miners"] for x in m]
                 want += [w for _, _, t in v["log"] for w in re.split(r"[:,] ", t, maxsplit=0 if ": " in t else 1)]          # the same words, with the designer's signs
-                want += [self.f.said("".join(t for t, _ in ps)) for ps, _ in v["info"]]
+                want += [self.f.said("".join(t for t, _ in ps)) for ps, _ in v["info"] if name != "wallet" or ps[0][1] != "amber"]
                 for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
                 for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
-        for name in self.STATES:                                      # the state line is said once, in INFO
+        for name in self.STATES.keys() - {"wallet"}:                  # the state line is said once, in INFO
             v = self.state(name); said = next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
             for out in ("\n".join(self.text(v)), "\n".join(self.f.plain(v, 113))):
                 for part in (self.f.said(said), said.split(": ", 1)[-1]): self.assertEqual(out.count(self.f.said(part)), 1 if part != "settled" else out.count(part), (name, part))
         for w, h in ((60, 16), (80, 23), (112, 29), (112, None)):
             for out in ("\n".join(self.text(self.state("wallet"), w, h)), "\n".join(self.f.plain(self.state("wallet"), w + 1, h))):
-                self.assertEqual((out.count("another program is using this wallet"), out.count("(1:24)")), (1, 1), (w, h))
+                self.assertEqual((out.count("WAITING"), len(re.findall("another program is using this wallet|wallet in use", out)), len(re.findall(r"\((?:◷ )?1:24\)", out))), (1 if h != 16 else 0, 1, 1), (w, h))
         self.assertRegex("\n".join(self.text(self.state("capped"))), r"│   SETTLED +HELD +FAILED +REFUSED +SKIPPED +QUEUED +│\n│   1 +1 +1 +1 +1 +3 +│")
     def test_every_state_fits_the_terminal(self):
         for name, (_, _, title) in self.STATES.items():
@@ -676,9 +676,11 @@ class V(unittest.TestCase):
                             if l[:1] in tuple("│╭╰├"): self.assertEqual((len(l), l[-1]), (W, dict(zip("│╭╰├", "│╮╯┤"))[l[0]]), at)
                         musts = [v["badge"][0], self.f.said(next(ps[0][0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event ")))[:30]]   # the state line, whatever else goes
                         card = (h or 60) >= 23 + (mode == "watch")               # 23 rows are drawn in a 24-row terminal: `run --live` keeps the card there
-                        if card: musts.append(f" {title} ")
+                        if name == "wallet" and card: musts[1] = "WAITING: another program is using this wallet (◷ 1:24)" if w >= 61 else "WAITING: wallet in use (◷ 1:24)"
+                        if name == "wallet" and w >= 87 and card: musts[1] = "WAITING: another program is using this wallet; starts when it finishes (◷ 1:24)"
+                        if card and name != "wallet": musts.append(f" {title} ")
                         if any(r["state"] == "HELD" for r in v["rows"]): musts += ["■ HELD", "line-3", "HELD: ", " FLOP at risk: check ", "resolve"]
-                        if name == "wallet": musts.append("(1:24)")
+                        if name == "wallet": self.assertEqual(len(re.findall(r"\((?:◷ )?1:24\)", text)), 1, at); musts[1:2] = musts[1:2] if card else []
                         for must in musts: self.assertIn(must, text, at)
                         if card: self.assertEqual("IN SESSION" in text, name == "session", at)
                         p = self.f.plain(v, w + 1, h, color=True); self.assertTrue("".join(p).isascii()); self.assertLessEqual(len(p), h or len(s), at)
@@ -690,7 +692,10 @@ class V(unittest.TestCase):
                     a = self.text(self.state("session", lines=lines), w, h)
                     for name in ("between", "offers", "wallet", "pool", "fee"):
                         b = self.text(self.state(name, lines=lines), w, h); at = (name, lines, w, h)
-                        self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
+                        if name == "wallet":                              # its sentence is in the card, so only INFO gets shorter, and what is below it
+                            info = next(i for i, l in enumerate(a) if l.startswith("── INFO")); above = lambda s: [x for x in frame(s) if x[0] < info]
+                            self.assertEqual((above(a), heads(a)), (above(b), heads(b)), at); self.assertLessEqual(len(b), len(a), at)
+                        else: self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
     def keyed(self, name, mode="live", lines=8, stop_file="x", asked=False, clear=False):
         """view() with the keys of a terminal; clear: c was pressed on this very screen."""
         k = self.f.Keys(stop_file); k.fd, k.asked = 0, asked; shown = {}; view = self.f.view
@@ -741,12 +746,60 @@ class V(unittest.TestCase):
             t = "\n".join(self.text(self.state("between"), w, h))
             self.assertIn("last session settled", t); self.assertNotIn("settled: settled", t)
 
+    def test_the_wait_for_the_wallet_is_said_in_the_header_of_the_card(self):
+        busy = "another program is using this wallet; starts when it finishes"; at = "asked the other program at 16:20:11; it is finishing its sessions"; hint = "k asks the other program to finish"
+        for used in ("0:00", "9:59", "59:58", "600:07"):
+            for new, asked, stop_file, says in ((None, False, "x", hint), (None, False, None, None), (at, True, "x", at), ("could not ask the other program (PermissionError)", False, "x", "could not ask the other program (PermissionError)")):
+                with unittest.mock.patch.dict(self.STATES, wallet=("waiting_wallet", f"{busy} ({used})" + (f"; {new}" if new else ""), "WAITING")):
+                    for mode in ("live", "watch"):
+                        v = self.keyed("wallet", mode, stop_file=stop_file, asked=asked); says_ = None if says == hint and mode == "watch" else says
+                        for w in (40, 46, 54, 60, 61, 70, 79, 86, 87, 99, 112, 200):
+                            for h in (16, 18, 20, 23, 30, 40, 60, 80, None):
+                                for s, glyph in ((self.text(v, w, h), "◷ "), (self.f.plain(v, w + 1, h), "")):
+                                    text = "\n".join(s); where = (used, says, mode, w, h, glyph); top = next((l for l in s if "WAITING" in l), None); waited = f"({glyph}{used})"
+                                    self.assertNotRegex(text, r"\(◷? ?\d+:\d\d\); ", where)
+                                    if not top: self.assertLess(h or 99, 23 + (mode == "watch"), where); self.assertRegex(text, rf"another program is using .*\({used}\)", where); continue       # no room for the card: in INFO, as before
+                                    self.assertEqual((text.count(waited), top.count(waited), len(re.findall("another program is using|wallet in use", text))), (1, 1, 1), where)
+                                    self.assertEqual((len(top), top[-1]), (min(w, 132), "╮" if glyph else "+"), where); self.assertRegex(top, r"\) [─-]+[╮+]$", where); self.assertNotIn("…", top)
+                                    full = [x for x in (busy, busy.split(";")[0], "wallet in use") if len(f"╭─  WAITING: {x} {waited} ─╮") <= min(w, 132)]
+                                    self.assertIn(f"  WAITING: {full[0]} {waited} ", top, where)                       # the longest one that fits
+                                    infos = s[next((i for i, l in enumerate(s) if l[3:7] == "INFO"), len(s)):]
+                                    self.assertEqual(sum((says_ or hint)[:28] in l for l in infos), 1 if says_ else 0, where); self.assertNotEqual(len(infos), 1, where)
+                                    if not infos: self.assertEqual((says_, s[-3:-1], bool(s[-4])), (None, ["", ""], True), where)      # nothing to say: no section, and the spacing stays
+        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="none"): self.assertIn("finishes (1:24) ─", "\n".join(self.text(self.state("wallet"))))
+        with unittest.mock.patch.dict(os.environ, FLOPONCE_ICONS="nerd"): self.assertIn("finishes (\U000f0150 1:24) ─", "\n".join(self.text(self.state("wallet"))))
+        self.assertIn("2 eligible offers (< 3); waiting 120 s", "\n".join(self.text(self.state("pool")))); self.assertNotIn("WAITING:", "\n".join(self.text(self.state("pool"))))     # only for the wallet
+    def test_only_the_card_of_a_wait_has_an_orange_border(self):
+        for name, (_, _, title) in self.STATES.items():
+            for w, h in ((60, 23), (80, 30), (112, 60), (112, None)):
+                box = []; on = False
+                for ps in self.f.screen(self.state(name), w, h):
+                    on = on or ps[:1] and ps[0][0] == "╭─ "
+                    if on: box.append(ps); on = not ps[0][0].startswith("╰")
+                    else: self.assertFalse([1 for t, st in ps if set(t) & set("│╭╮╰╯├┤") and st == "amber"], name)
+                styles = {st for ps in box for t, st in ps if set(t) & set("│╭╮╰╯─")}; self.assertEqual(styles, {"amber" if title == "WAITING" else self.f.BORDER}, (name, w, h))
+        if HAVE_RICH:
+            sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
+            for style, _ in floponce_ui.STYLE.values(): self.assertTrue(style["warn"].endswith(" on " + style["amber"]))     # the colour of the badge
+    def test_an_extra_empty_line_above_the_log(self):
+        log = lambda s: next((i for i, l in enumerate(s) if l.startswith("── LOG")), None)
+        for name in self.STATES:
+            for mode in ("live", "watch"):
+                for w in (40, 60, 80, 112, 200):
+                    for lines in (1, 8, 60):
+                        v = self.state(name, mode, lines); s = self.text(v, w); i = log(s); at = (name, mode, w, lines)
+                        self.assertEqual((s[i - 3:i], bool(s[i - 4])), ([""] * 3, True), at)                 # two between all other panels
+                        for h in range(30, 70, 3):
+                            s = self.text(v, w, h); i = log(s)
+                            if i: self.assertEqual(s[i - 1], "", (*at, h))
+                    high = self.text(v := self.state(name, mode), w, 200); h = len(self.text(self.state("fee" if name == "wallet" else name, mode), w, 200)); i = log(high)
+                    self.assertEqual(self.text(v, w, h), high, at); self.assertEqual(self.text(v, w, h - 1), high[:i - 1] + high[i:], at)      # one row less: this line goes, and nothing else
     def test_borders_have_the_colour_of_the_logo(self):
         f = self.f; self.assertEqual(f.LOGO_O, f.BORDER)
         for name in self.STATES:
             for w, h in ((60, 16), (80, 23), (112, 29), (112, None), (200, 60)):
                 ps = [p for row in f.screen(self.state(name), w, h) for p in row]; frames = [st for t, st in ps if set(t) & set("│╭╮╰╯├┤─")]
-                self.assertEqual(set(frames), {f.BORDER}, (name, w, h)); self.assertTrue([st for t, st in ps if t in ("o", "█▀█", "█ █", "▀▀▀") and st.lower() == f.BORDER])
+                self.assertEqual(set(frames) - ({"amber"} if self.STATES[name][2] == "WAITING" else set()), {f.BORDER}, (name, w, h)); self.assertTrue([st for t, st in ps if t in ("o", "█▀█", "█ █", "▀▀▀") and st.lower() == f.BORDER])
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
             for style, _ in floponce_ui.STYLE.values(): self.assertEqual(style[f.LOGO_O.upper()].split()[-1], style[f.BORDER])
@@ -759,7 +812,9 @@ class V(unittest.TestCase):
                             v = self.state(name, mode, lines); s = [l.strip() for l in self.text(v, w, h)]; at = (name, mode, lines, w, h)
                             logo = next(i for i, l in enumerate(s) if v["clock"] in l); logo += 1 if s[0].startswith("█") else 0
                             self.assertEqual((s[logo + 1], bool(s[logo + 2])), ("", True), at)
-                            self.assertEqual(s[s.index(next(l for l in s if l.startswith("── INFO"))) - 1], "", at)
+                            info = next((i for i, l in enumerate(s) if l.startswith("── INFO")), None)
+                            if info is None: self.assertEqual(name, "wallet")         # the card says it, and INFO has nothing to add
+                            else: self.assertEqual(s[info - 1], "", at)
                             if v["key"]: self.assertEqual((s[-3:-1], s[-1], bool(s[-4])), (["", ""], "  ".join(v["key"]), True), at)        # exactly two, and the key is the last row
     def test_session_card_columns(self):
         order = ["LINE", "OPENED", "MINER", "TRY", "ESCROW CAP", "CLI TIME LIMIT"]; values = ["line-1", self.f.clock(9000), "5MinerAb", "1/3", "0.9 FLOP", "2:12 / 30:00"]
@@ -821,7 +876,7 @@ class V(unittest.TestCase):
                 for w, h in ((107, 27), (127, 27), (131, 27), (131, 39)):
                     s = self.text(self.state(name, "watch" if name in ("none", "dry") else "live", lines), w, h); text = "\n".join(s)
                     if w >= 112 or name not in ("none", "dry"): self.assertIn("█▀▀", text, (name, lines, w, h))
-                    self.assertIn(f" {self.STATES[name][2]} ", text)                                          # and the first card with it
+                    self.assertRegex(text, f" {self.STATES[name][2]}:? ")                                          # and the first card with it
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}

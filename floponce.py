@@ -228,6 +228,7 @@ class WalletLock:
         try: self.mine() and os.rmdir(self.path)
         except OSError: pass
 
+WALLET_BUSY = "another program is using this wallet; starts when it finishes"
 def wait_for_wallet(c, lock, line, limit, keys):
     """Wait until no other program uses the wallet; False after `limit` s. The live view counts the wait, and its key k asks
     the other program to finish (--wallet-stop-file)."""
@@ -236,8 +237,8 @@ def wait_for_wallet(c, lock, line, limit, keys):
         w = int(time.monotonic() - t0); pressed = keys.ask.is_set()
         if w >= limit: return False
         if not w: log(f"the wallet is in use by another program; waiting up to {mmss(limit)}", in_view=True)
-        note(c, phase="waiting_wallet", line=line, miner=None, escrow=None,
-             note=f"{keys.request() or 'another program is using this wallet; starts when it finishes'} ({mmss(w)})")
+        new = keys.request()
+        note(c, phase="waiting_wallet", line=line, miner=None, escrow=None, note=f"{WALLET_BUSY} ({mmss(w)})" + (f"; {new}" if new else ""))
         if pressed: keys.redraw()
         keys.ask.wait(min(2, limit - w))                   # a press ends this pause at once
     return True
@@ -621,9 +622,15 @@ def session_time(v):
         m = re.search(r" in session on .*: (\d+):(\d\d) of (\d+):(\d\d);", ps[0][0])
         if m:
             a, b, c, d = map(int, m.groups()); return (a * 60 + b, c * 60 + d) if c * 60 + d else None
+def wallet_wait(v):
+    """(the time waited, what was done about it or None) while the run waits for the wallet, as view() states them in INFO; else None."""
+    for ps, _ in v["info"]:
+        m = re.fullmatch(re.escape(WALLET_BUSY) + r" \((\d+:\d\d)\)(?:; (.*))?", ps[0][0])
+        if m: return m.groups()
 def said(t): return re.sub(r"^(\w+): \1$", r"last session \1", t)   # between sessions the ledger's note reads "settled: settled"
 def doing(v):
-    """(title, its style) of the first card, from the rows and the state line view() put in INFO. The line itself stays in INFO only."""
+    """(title, its style) of the first card, from the rows and the state line view() put in INFO. The line itself stays in INFO only, but
+    the wait for the wallet is said in the card's header instead."""
     text, st = next(ps[0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
     if any(r["state"] == "in session" for r in v["rows"]): return "IN SESSION", "session"
     return {"b": ("DONE", "chip"), "AMBER": ("STALE", "warn"), "amber": ("WAITING", "warn"), "grey": ("NO RUN STATUS", "chip")}.get(st) or \
@@ -633,21 +640,23 @@ def screen(v, width, height=None, art=True):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. At a given size each
     panel keeps its place and height from session to session. In a short terminal the spacing goes first, then the standing notes,
     RECENT MINERS, LOG, the last rule, the first rule, the blank rows around the cards, the logo, the time bar and the first card. The
-    blank rows under the name, above INFO and above the key go last; the table, what is HELD and what the run does now never do."""
+    blank rows under the name, above INFO and above the key go last; the table, what is HELD and what the run does now never do. The
+    second blank row above LOG goes before anything else."""
     W = max(40, min(width, 132)); pad = 3 if W >= 80 else 1; room = W - 2 - 2 * pad; rows = v["rows"]; none = [("–", "grey")]
     line = [("─" * W, BORDER)]
     def ends(left, right): return left + [(" " * (W - size(left) - size(right)), "")] + right if size(left) + size(right) + 2 <= W else left
     def rule(name, sub=""):
         ps = [("── ", BORDER), (name, "b")] + ([("  " + sub, "grey")] if sub else []) + [(" ", "")]
         return ps + [("─" * max(0, W - size(ps)), BORDER)]
-    def frame(lines): return [[("│" + " " * pad, BORDER)] + ps + [(" " * (W - 2 - pad - size(ps)), ""), ("│", BORDER)] for ps in (crop(ps, room) for ps in lines)]
-    def edge(l, r): return [(l + "─" * (W - 2) + r, BORDER)]
+    def frame(lines, st=BORDER): return [[("│" + " " * pad, st)] + ps + [(" " * (W - 2 - pad - size(ps)), ""), ("│", st)] for ps in (crop(ps, room) for ps in lines)]
+    def edge(l, r, st=BORDER): return [(l + "─" * (W - 2) + r, st)]
     def flop(t): return none if t == "–" else [(t, "b"), (" FLOP", "grey")]
     def value(t, st=""): return none if t == "–" else [(t, st)]
 
     badge = [(f" {v['badge'][0]} ", v["badge"][1])]
     meta = [(v["model"], ""), ("  ·  ", "dot"), (v["db"], ""), ("  ·  ", "dot"), (v["clock"], "grey")]
-    for i, icon in enumerate(ICONS.get(os.environ.get("FLOPONCE_ICONS", "").lower(), ICONS[""]) if art else ""): meta.insert(3 * i, (icon + " ", "grey"))
+    icons = ICONS.get(os.environ.get("FLOPONCE_ICONS", "").lower(), ICONS[""]) if art else ""
+    for i, icon in enumerate(icons): meta.insert(3 * i, (icon + " ", "grey"))
     def head(big):
         if big and art and 32 + 3 + size(badge) + 2 + size(meta) <= W:
             art_ = [[(t, LOGO_O if i in (1, 3) else "") for i, t in enumerate(r)] for r in ART]
@@ -676,6 +685,19 @@ def screen(v, width, height=None, art=True):
         pct = f"{100 * t[0] // t[1]}%"; left = [("TIME USED: ", "grey")] + time_tiles(*t, max(1, (room - 12 - len(pct)) // 2))
         fields2 = left + [(" " * (room - size(left) - len(pct)), ""), (pct, "b")]
     else: fields2 = []                                     # the row stays, so nothing moves; without a limit there is no bar, and none is made up
+    wait = wallet_wait(v); card_st = "amber" if title == "WAITING" else BORDER; top = [("╭─ ", card_st), (f" {title} ", title_st)]
+    if wait:                                               # the wait for the wallet is said here: in fewer words, but always with its time
+        for text in (WALLET_BUSY, WALLET_BUSY.split(";")[0], "wallet in use"):
+            top[1:] = [(f" {title}:", title_st), (f" {text} ({icons[2] + ' ' if icons else ''}{wait[0]})", "amber")]
+            if size(top) + 3 <= W: break
+    top += [(" " + "─" * (W - size(top) - 2) + "╮", card_st)]
+    can_ask = any(k == "k" and on for k, _, on in v.get("keys", []))
+    news = [(wait[1], "amber")] if wait and wait[1] else [("k", "b"), (" asks the other program to finish", "grey")] if can_ask else []
+    def info(lvl, measure):
+        """The INFO lines at one level. The wait for the wallet is in the card's header: here is only what is new, if anything."""
+        out = [ps for ps, standing in v["info"] if lvl < 3 or not standing and (lvl < 6 or not ps[0][0].startswith("last event "))]
+        if wait and not measure: out = [ps if not ps[0][0].startswith(WALLET_BUSY) else news if lvl < 11 else [(f"{WALLET_BUSY} ({wait[0]})", ps[0][1])] for ps in out]
+        return [ps for ps in out if ps]
 
     # The table: fixed columns, so they don't move with the states and notes; a narrow one gives its room to the notes.
     names = dict(line="LINE", state="STATE", try_="TRY", miner="MINER", max="MAX FLOP", took="TOOK", tokens="TOKENS")
@@ -719,31 +741,32 @@ def screen(v, width, height=None, art=True):
             if size(ps) <= W: break
         return ps
 
-    def build(lvl, n):
+    def build(lvl, n, second, measure=False):
+        """The rows at one level. second: the second blank row above LOG. measure: count the rows that a cleared LOG or a line that moved
+        out of INFO would take, so nothing else moves when they go or come back."""
         keep = [[]] if lvl < 12 else []; one = [[]] if lvl < 8 else []; gap = [[], []] if not lvl else one
         air = [[]] if lvl < 2 else []; inset = [[]] if not lvl else []
         o = head(lvl < 9) + keep + ([line, []] if lvl < 7 else []) + metrics + gap
         if lvl < 11:
-            o += [[("╭─ ", BORDER), (f" {title} ", title_st), (" " + "─" * (W - 7 - len(title)) + "╮", BORDER)]]
-            o += frame(air + fields + air + ([fields2] if lvl < 10 else []) + air) + [edge("╰", "╯")] + one
+            o += [top] + frame(air + fields + air + ([fields2] if lvl < 10 else []) + air, card_st) + [edge("╰", "╯", card_st)] + one
         more = [[(f"... {len(body) - n} more line{'s' if len(body) - n > 1 else ''}", "grey")]] if n < len(body) else []
         o += [edge("╭", "╮")] + frame([labels]) + [edge("├", "┤")] + frame(inset + body[:n] + more + inset)
         if lvl < 8: o += [edge("├", "┤")]
         o += frame(held + (foot if lvl < 6 else [counts + [("  ·  ", "dot"), (v["progress"], "")]])) + [edge("╰", "╯")] + (gap or keep)
         if lvl < 4: o += [rule("RECENT MINERS", "one session at a time, not parallel lanes")] + (each if lvl < 2 else joined) + gap
-        if lvl < 5: o += [rule("LOG", "from the ledger")] + log_ + gap
-        o += [rule("INFO")] + [[("• ", "grey")] + crop(ps, W - 2) for ps, standing in v["info"]
-                               if lvl < 3 or not standing and (lvl < 6 or not ps[0][0].startswith("last event "))]
+        if lvl < 5: o += [[]] * second + [rule("LOG", "from the ledger")] + log_ + [[]] * (5 - len(log_) if measure else 0) + gap
+        says = info(lvl, measure)
+        if says: o += [rule("INFO")] + [[("• ", "grey")] + crop(ps, W - 2) for ps in says]
+        while not o[-1]: o.pop()                           # without an INFO there is no room left for one
         if v["key"]: o += (keep + [line] if lvl < 6 else []) + 2 * keep + [footer(lvl < 5)]
         return o
-    total = len(body); n = min(total, 40); lvl = 0
+    total = len(body); n = min(total, 40); lvl = 0; second = 1
     if height:
-        for lvl in range(13):
-            room_ = height - len(build(lvl, 0)) + 1        # build(.., 0) already counts a "more lines" row
-            if lvl < 5: room_ -= 5 - len(log_)             # a cleared log keeps its claim, so what is above it stays in place
-            if room_ >= min(total, 4 if lvl < 8 else 3): break
+        for lvl, second in ((l, x) for l in range(13) for x in ((1, 0) if l < 5 else (0,))):
+            room_ = height - len(build(lvl, 0, second, True)) + 1       # build(.., 0, ..) already counts a "more lines" row
+            if room_ >= min(total, 41 if second else 4 if lvl < 8 else 3): break       # the second blank row never costs a row of the table
         n = min(n, room_ if room_ >= total else max(1, room_ - 1))
-    return [crop(ps, W) for ps in build(lvl, n)]
+    return [crop(ps, W) for ps in build(lvl, n, second)]
 
 ASCII = str.maketrans({"─": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~",
                        "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "├": "+", "┤": "+"})
@@ -865,16 +888,16 @@ class Keys:
         if k in ("c", "C"):                                # the entries on the screen, not one that arrived since it was drawn
             self.mark = (time.time(), max([x["id"] for x in self.seen], default=-1), {x["id"] for x in self.seen if x["state"] == "opening"}); self.redraw()
     def request(self):
-        """During a wait for the wallet: pass on a press of k. -> what to say instead of the usual text, or None. The file stays until the
-        other program removes it, so a second press changes nothing; once it is gone, k can ask again."""
+        """During a wait for the wallet: pass on a press of k. -> what there is to say about it, or None. The file stays until the other
+        program removes it, so a second press changes nothing; once it is gone, k can ask again."""
         pressed = self.ask.is_set(); self.ask.clear()
         if not self.stop_file: return None
         if pressed:
             try: open(self.stop_file, "a").close(); self.error = None
             except OSError as e: self.error = type(e).__name__
-        self.asked = os.path.exists(self.stop_file)
-        if self.asked: return "asked for the wallet: the other program is finishing its sessions"
-        return f"could not ask for the wallet ({self.error}); starts when the other program finishes" if self.error else None
+        try: at = os.stat(self.stop_file).st_mtime; self.asked = True
+        except OSError: self.asked = False; return f"could not ask the other program ({self.error})" if self.error else None
+        return f"asked the other program at {clock(at)}; it is finishing its sessions"
     def redraw(self):
         try: self.draw()
         except Exception: pass                             # the view redraws itself every second anyway

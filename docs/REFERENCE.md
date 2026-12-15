@@ -146,7 +146,8 @@ What the labels mean:
 - **The first card** says what the run is doing: `IN SESSION`, `STARTING`, `WAITING` (for fees, offers or the wallet),
   `BETWEEN SESSIONS`, `DRY RUN`, `DONE` with the reason it stopped, `STALE`, or `NO RUN STATUS`. Its time limit and tiles
   appear only while a session runs. After the run it shows how many lines ended in each state. The sentence that explains
-  the state, with the time it has lasted, is in `INFO`.
+  the state, with the time it has lasted, is in `INFO`. Only the wait for the wallet is said in the card's own header.
+  While the run waits, the card's border is orange.
 - **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
   session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
   + 600 s), not progress. `■` is the time used so far, `□` the time left (without Rich: `#` and `.`).
@@ -158,7 +159,7 @@ What the labels mean:
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
-- The full layout needs about 117 columns and 68 rows. A smaller terminal gets a tighter one. A narrow one leaves out the
+- The full layout needs about 117 columns and 69 rows. A smaller terminal gets a tighter one. A narrow one leaves out the
   TOKENS and TOOK columns, and below 84 columns the logo. A short one leaves out the spacing, the notes, RECENT MINERS,
   LOG, the logo, the tiles and, last, the first card. In 24 rows a run still has the card, the table, `INFO` and the key.
 - The view shows miners as 8-character prefixes. It never shows replies, channels, the keystore path, the password
