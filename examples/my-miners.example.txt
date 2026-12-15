@@ -1,0 +1,3 @@
+# Miners floponce must never pay: one address per line. Anything after the address is a note.
+# Copy this file to my-miners.txt (Git ignores that one) and add the address of every miner you run, for example:
+#   5xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  my first miner

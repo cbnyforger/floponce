@@ -78,6 +78,30 @@ class T(unittest.TestCase):
         self.run_tool(); self.run_tool()
         self.assertEqual(len(self.calls()), 3)                       # second run opens nothing
         self.assertEqual({s for _, s in self.states()}, {"settled"})
+    def test_examples_run_as_documented(self):
+        root = os.path.dirname(TOOL); text = __import__("pathlib").Path(root, "examples", "README.md").read_text()
+        cmds = [l.split() for l in text.splitlines() if l.startswith("python3 floponce.py") and " run " in l]
+        self.assertEqual(len(cmds), 4); ids = []
+        with open(os.path.join(self.d, "mine.txt"), "w") as f: f.write("# none\n")
+        for c in cmds:
+            self.assertEqual(c[-1], "--dry-run"); jobs = c[c.index("run") + 1]; cap = int(c[c.index("--cap") + 1])
+            with open(os.path.join(root, jobs)) as f: lines = [json.loads(l) for l in f]
+            ids += [j["id"] for j in lines]; self.assertEqual(cap, len(lines) + 1)
+            self.assertIn(f"| {cap * int(c[c.index('--max-flop') + 1])} FLOP |", text)
+            args = [os.path.join(root, x) if x == jobs else os.path.join(self.d, "mine.txt") if x.endswith("my-miners.txt") else x for x in c[2:-1]]
+            fake = ["--cli", self.cli, "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", "--max-flop", "9"]
+            env = dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log); before = len(self.calls())
+            for extra, opened in ((["--dry-run"], 0), ([], len(lines)), ([], 0)):      # a dry run, a real one, and the same again
+                p = subprocess.run([sys.executable, TOOL, *args, *fake, *extra], cwd=self.d, env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr); self.assertEqual(len(self.calls()) - before, opened, (jobs, extra, p.stdout)); before = len(self.calls())
+        self.assertEqual(len(ids), len(set(ids)))
+    def test_bug_report(self):
+        script = os.path.join(os.path.dirname(TOOL), "examples", "bug_report.py"); self.run_tool("errchannel"); self.run_tool("ok")
+        before = open(self.db, "rb").read()
+        p = subprocess.run([sys.executable, script, self.db], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("held: outcome unknown", p.stdout); self.assertIn("0x" + "9" * 64, p.stdout)
+        for private in ("Summarise:", "A summary.", self.d): self.assertNotIn(private, p.stdout)
+        self.assertEqual(open(self.db, "rb").read(), before); self.assertNotEqual(subprocess.run([sys.executable, script, self.db + "x"], capture_output=True).returncode, 0)
     def test_unknown_is_held(self):
         self.run_tool("unknown"); self.run_tool("ok")
         self.assertEqual(len(self.calls()), 3)                       # held lines are never reopened

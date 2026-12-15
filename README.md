@@ -28,24 +28,31 @@ Ctrl-C or a re-run it knows which lines are paid, which can still run, and which
 
 ## Who it's for
 
+Each group has a [ready-made example](examples/README.md). The commands start as dry runs, so you can try them without
+spending.
+
 **You have a batch of prompts** (summaries, digests, translations, test questions)
 - Put them in one file, set a limit and start it with one command.
 - If the run stops halfway, start it again. Settled lines are skipped. A held line
   stays held until you resolve it.
+- **Try it:** [a summary, a rewrite, a translation and a test question](examples/README.md#batch)
 
 **You run unattended jobs or build an agent**
 - A session with an unclear ending is put on hold instead of being paid again.
 - Your own tools can take turns with one wallet (`--wallet-lock`) and share a list of work that's already paid
   (`--registry`). Each tool has to support this.
+- **Try it:** [a job you can start again and again without paying twice](examples/README.md#unattended)
 
 **You run a miner**
 - Other people's prompts can reach you as paid sessions, at your offer's minimum. floponce picks at random from the
   eligible offers, and by default opens at most 3 sessions per miner.
 - If you use floponce yourself, `--exclude` keeps your own miners out of the picks.
+- **Try it:** [a run that never pays your own miners](examples/README.md#miner)
 
 **You build on FLOP or test it**
 - Every attempt is recorded with its miner, time, outcome and error, which helps when you report a bug.
 - The core is one Python file that uses only the standard library, under the MIT license. Runs go through the official CLI.
+- **Try it:** [one test session, and a table for your bug report](examples/README.md#probe)
 
 ## Quick start
 
@@ -141,7 +148,7 @@ share.
 
 - **[Reference](docs/REFERENCE.md):** what a run does step by step, all outcomes, every label in the live view, sharing a
   wallet or a work list between tools.
-- **[Example](examples/github_digest.py):** build a job file from a GitHub repo's newest issues.
+- **[Examples](examples/README.md):** the four above, and a script that builds a job file from a GitHub repo's newest issues.
 - **[Contributing](CONTRIBUTING.md):** how to help, and what's on the roadmap.
 - **License:** MIT
 

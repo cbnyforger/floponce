@@ -1,0 +1,1 @@
+{"id": "probe-1", "title": "Probe: timeout and refusal", "max_tokens": 700, "prompt": "Explain in about 200 words the difference between a timeout and a refusal in a client-server protocol. Give one example of each, and say which of the two is safe to retry without checking first, and why."}
