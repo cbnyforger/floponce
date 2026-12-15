@@ -440,15 +440,42 @@ class T(unittest.TestCase):
             t.until(r"finishes \((◷ )?0:0[2-9]\)"); self.assertNotIn("k asks", t.text()); self.assertNotIn("ask for the wallet", t.text())
             os.remove(ask); t.until(r"k  ask for the wallet"); self.assertIn("k asks the other program to finish", t.text())      # it started again
             os.rmdir(lock); self.assertEqual(t.end(), (0, t.before)); self.assertEqual(self.states(), [("l0", "settled")]); self.assertFalse(os.path.exists(ask))
-    def test_a_kill_in_a_session_leaves_the_wallet_folder(self):
-        """A plain kill reaches only the run. Its CLI goes on, and it signs with the wallet, so the folder must not be freed."""
+    def npx(self, stubborn=False):
+        """A --cli that works like npx: a small program that starts the real CLI as its own child. -> (the command, the file with the child's pid)"""
+        pid = os.path.join(self.d, "cli.pid"); sh = os.path.join(self.d, "npx.sh"); trap = "trap '' TERM; " if stubborn else ""
+        Path(sh).write_text(f"{trap}{sys.executable} {self.cli.split()[-1]} \"$@\" &\necho $! > {pid}\nwait\n"); return f"sh {sh}", pid
+    def gone(self, pidfile):
+        pid = int(Path(pidfile).read_text()); os.remove(pidfile)
+        for _ in range(60):
+            try: os.kill(pid, 0); __import__("time").sleep(0.05)
+            except ProcessLookupError: return True
+        os.kill(pid, 9); return False
+    def test_nothing_of_the_cli_is_left_when_a_run_stops(self):
+        """Ctrl-C, a closed terminal and a kill: the CLI under npx ends too, and only then is the wallet free. The line stays held."""
         import signal
-        lock = os.path.join(self.d, "w.lock"); self.one_line(); p = self.start_sleeping_run("--wallet-lock", lock)
-        cli = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]
-        p.send_signal(signal.SIGTERM); self.assertEqual(p.wait(20), -signal.SIGTERM); os.kill(int(cli), 0); self.assertTrue(os.path.isdir(lock))
-        os.kill(int(cli), signal.SIGKILL); p.communicate(timeout=20)
-        t = self.term("--wallet-lock", os.path.join(self.d, "w2.lock"), "--plain", mode="sleep"); t.until("IN SESSION"); t.kill(signal.SIGTERM)      # the same with the live view
-        self.assertEqual(t.end(), (-signal.SIGTERM, t.before)); self.assertTrue(os.path.isdir(os.path.join(self.d, "w2.lock")))
+        lock = os.path.join(self.d, "w.lock"); self.one_line(); self.cli, pid = self.npx()
+        for sig, rc in ((signal.SIGINT, 130), (signal.SIGHUP, 129), (signal.SIGTERM, 143)):
+            [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+            p = self.start_sleeping_run("--wallet-lock", lock); self.wait_file(pid); self.assertTrue(os.path.isdir(lock))
+            p.send_signal(sig); p.communicate(timeout=20); self.assertEqual(p.returncode, rc); self.assertTrue(self.gone(pid), sig)
+            self.assertFalse(os.path.exists(lock), sig); self.assertEqual(self.states(), [("l0", "opening")])
+        [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
+        t = self.term("--wallet-lock", lock, "--plain", mode="sleep"); t.until("IN SESSION"); self.wait_file(pid); t.kill(signal.SIGTERM)      # the same with the live view
+        self.assertEqual(t.end(), (143, t.before)); self.assertTrue(self.gone(pid)); self.assertFalse(os.path.exists(lock))
+    def test_nothing_of_the_cli_is_left_after_the_time_limit(self):
+        import time
+        f = load_tool()
+        os.environ.update(FAKE_MODE="sleep", FAKE_LOG=self.log); self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_MODE", "FAKE_LOG")])
+        for stubborn, grace in ((False, 10), (True, .5)):      # one that ignores the request is forced
+            cmd, pid = self.npx(stubborn); t0 = time.monotonic(); stop = f.stop_group
+            with unittest.mock.patch.object(f, "stop_group", lambda p: stop(p, grace)), self.assertRaises(subprocess.TimeoutExpired):
+                f.run_cli(cmd.split() + ["session", "run", "--miner", "5Miner", "--model", "m", "--prompt", "x", "--max-flop", "1"], 1.5)
+            self.assertTrue(self.gone(pid), stubborn); self.assertLess(time.monotonic() - t0, 8)
+    def wait_file(self, path):
+        for _ in range(100):
+            if os.path.exists(path) and Path(path).read_text().strip(): return
+            __import__("time").sleep(0.05)
+        self.fail(f"no {path}")
     def test_k_does_nothing_without_a_stop_file_or_a_wait(self):
         lock = os.path.join(self.d, "w.lock"); ask = os.path.join(self.d, "other.stop"); self.one_line(); os.mkdir(lock)
         t = self.term("--wallet-lock", lock, "--plain"); s = t.until(r"c  clear the log"); self.assertNotIn("the wallet  ", s); t.type(b"k")
@@ -491,7 +518,7 @@ class T(unittest.TestCase):
         lock = os.path.join(self.d, "w.lock"); self.one_line()
         for extra in self.VIEWS:
             t = self.term(*extra); self.assertEqual(t.end(), (0, t.before)); self.assertIn(b"\x1b[?25h", t.raw)                 # the normal end
-            for how, rc in (("ctrl-c", 130), ("error", 1), (signal.SIGTERM, -signal.SIGTERM), (signal.SIGHUP, -signal.SIGHUP), ("waiting", -signal.SIGTERM)):
+            for how, rc in (("ctrl-c", 130), ("error", 1), (signal.SIGTERM, 143), (signal.SIGHUP, 129), ("waiting", 143)):
                 if how == "waiting": os.mkdir(lock)
                 t = self.term(*extra, *(("--wallet-lock", lock) if how == "waiting" else ()), mode="sleep"); t.until("WAITING" if how == "waiting" else "IN SESSION"); t.until("clear the log")
                 self.assertTrue(t.cbreak(), how)                       # no echo, no Enter needed, and Ctrl-C still a signal

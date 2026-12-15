@@ -99,8 +99,9 @@ prompts or replies. Pick keys that change when the work should be bought again (
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
 - If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
   folder exists (the live view counts the wait), creates it before its first open and removes it when it ends. The other
-  program must do the same. After a crash or a `kill`, remove the folder yourself once nothing uses the wallet: the CLI of a
-  session that was running can outlive the run and still sign.
+  program must do the same. When a run stops (the time limit of a session, Ctrl-C, a closed terminal, `kill`), it first
+  stops the CLI with everything the CLI started, and only then removes the folder. After a crash or a `kill -9`, remove it
+  yourself once nothing uses the wallet: the CLI of a session that was running can outlive the run and still sign.
 - If the other program can be asked to finish, add `--wallet-stop-file FILE`. While a `run --live` waits for the wallet, the
   key `k` creates that (empty) file. The other program has to watch for it, start nothing new, finish what it is doing and
   release the folder. It also has to remove the file when it starts again; floponce never does. If the file is already there

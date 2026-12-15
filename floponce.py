@@ -135,6 +135,25 @@ def offers(indexers, model, max_flop, duration):
     return uniq
 
 # ---------- one session ----------
+def run_cli(cmd, limit):
+    """Run the CLI in a process group of its own and leave nothing of it behind. npx starts the real CLI as its own child, so
+    stopping npx alone would leave a program that can still sign with the wallet."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, start_new_session=True) as p:
+        try: out, err = p.communicate(timeout=limit)
+        except BaseException: stop_group(p); raise         # the time limit, Ctrl-C, a closed terminal, kill
+    return p.returncode, out or "", err or ""
+
+def stop_group(p, grace=10):
+    """Ask every process of the group to stop, and after `grace` s (or a second Ctrl-C) force it."""
+    def send(s):
+        p.poll()                                           # collects npx, so that an empty group reads as gone
+        try: os.killpg(p.pid, s); return True
+        except (ProcessLookupError, PermissionError): return False       # macOS says EPERM when only ended processes are left
+    try:
+        end = time.monotonic() + grace; send(signal.SIGTERM)
+        while send(0) and time.monotonic() < end: time.sleep(.1)
+    finally: send(signal.SIGKILL)
+
 def run_session(a, o, prompt, max_tokens):
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
           ["--network", "testnet", "--keystore", a.keystore] + (["--password-env", a.password_env] if a.password_env else []) + \
@@ -142,12 +161,11 @@ def run_session(a, o, prompt, max_tokens):
            "--max-tokens", str(max_tokens), "--max-duration", str(a.duration), "--via", "offer", "--indexer", o["indexer"],
            "--endpoint", o["endpoint"], "--json"]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.duration + 600, stdin=subprocess.DEVNULL)
-        out, rc = (p.stdout or "") + "\n" + (p.stderr or ""), p.returncode
-    except subprocess.TimeoutExpired as e:
-        return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (killed): check the wallet's channels")
+        rc, stdout, stderr = run_cli(cmd, a.duration + 600); out = stdout + "\n" + stderr
+    except subprocess.TimeoutExpired:
+        return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (stopped): check the wallet's channels")
     j = {}
-    for text in (p.stdout, p.stderr):                      # the CLI prints a result on stdout, but an error on stderr
+    for text in (stdout, stderr):                      # the CLI prints a result on stdout, but an error on stderr
         m = re.search(r"(?ms)^\{.*\}", text or "")
         if m and not j:
             try: j = json.loads(m.group(0))
@@ -269,7 +287,8 @@ def cmd_run(a):
     st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
     def stop(msg): log(msg, in_view=True); st["stop"] = msg
     lock = WalletLock(a.wallet_lock) if a.wallet_lock and not a.dry_run else None
-    if lock: signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))     # closing the terminal also frees the wallet
+    for s in (signal.SIGHUP, signal.SIGTERM):              # a closed terminal or a kill: stop the CLI, then free the wallet (not under nohup)
+        if signal.getsignal(s) == signal.SIG_DFL: signal.signal(s, lambda n, _: sys.exit(128 + n))
     keys = Keys(a.wallet_stop_file)                        # does nothing until the live view is up
     shown = None                                           # --live: the same read-only view, under the few lines it doesn't show
     if a.live and not terminal_ok(): print("floponce: --live needs a terminal; running without the live view", file=sys.stderr)
