@@ -85,9 +85,9 @@ python3 floponce.py                            # bare, in a terminal, with an ex
 
 - Without a terminal (a pipe, cron, CI), `watch` prints one snapshot and exits; `--once` does that in a terminal too.
   `run --live` without a terminal prints one note on stderr and otherwise runs exactly as without it.
-- With `--live`, the run prints only the lines the view doesn't show in full, above it: an offer list it can't read, a
-  skipped line, a session that didn't settle, a reply that wasn't accepted, and dry-run picks. Without `--live` it prints
-  every line.
+- With `--live`, the run prints only what the view doesn't show in full, above it: an offer list it can't read, a line it
+  refuses to run and why, a work key that is already claimed, a session that didn't settle, a reply that wasn't accepted,
+  and dry-run picks. Lines that are already paid or held appear only in the view. Without `--live` it prints everything.
 - Bare `floponce` opens the view only when stdout is a terminal and the ledger already exists. Otherwise it prints the
   usage and exits 2, as before. It never creates a ledger.
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
