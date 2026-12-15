@@ -1037,7 +1037,7 @@ class V(unittest.TestCase):
                                 if h is None or h >= 23: self.assertEqual(s[-3:-1], ["", ""], at)
         self.assertEqual(self.keyed("wallet", stop_file=None)["keys"], [("c", "clear the log", True)])
         self.assertEqual(self.keyed("wallet", asked=True)["keys"][0], ("k", "asked for the wallet", False))
-        chip = lambda asked: next(st for t, st in self.f.screen(self.keyed("wallet", asked=asked), 112)[-1] if t == " k "); self.assertEqual((chip(False), chip(True)), ("chip", "grey"))
+        chip = lambda asked: next(st for t, st in self.f.screen(self.keyed("wallet", asked=asked), 112)[-1] if t == " k "); self.assertEqual((chip(False), chip(True)), ("chip", "chip"))
     def test_a_cleared_log_hides_what_was_there_and_shows_what_comes(self):
         st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=190, line="b", miner="5MinerAb", cap=20, tries=3, duration=1200, model="qwen/qwen3-14b",
                   lines=json.dumps([{"id": x, "guard": None} for x in "abcdefgh"]))

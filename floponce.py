@@ -875,7 +875,7 @@ def screen(v, width, height=None, art=True, links=False):
     def footer(log_shown):
         ks = [(*v["key"], True)] + [k for k in v.get("keys", []) if k[0] != "c" or log_shown]
         for short in (False, True):                        # a narrow terminal gets the first word of each
-            ps = [p for k, what, on in ks for p in (("   ", ""), (f" {k} ", "chip" if on else "grey"), (" " + (what.split()[0] if short else what), "grey"))][1:]
+            ps = [p for k, what, _ in ks for p in (("   ", ""), (f" {k} ", "chip"), (" " + (what.split()[0] if short else what), "grey"))][1:]
             if size(ps) <= W: break
         return ps
 
