@@ -596,7 +596,7 @@ class Explorer(http.server.BaseHTTPRequestHandler):
         self.server.asked.append((self.path, str(self.headers))); kind = self.server.kind; miner = self.path.split("miner=")[-1]; t = int(time.time() * 1000)
         row = lambda agent, ch, at, m=miner: dict(agent=agent, miner=m, channelId=ch, openedAt=at, status="open")
         rows = [row("5SomebodyElse", "0x" + "1" * 64, t + 9000), row(ME, "0x" + "2" * 64, t - 60000), row(ME, "0x" + "3" * 64, t + 9000, "5OtherMiner"), row(ME, "0x4\x1b]8;;", t + 9000),
-                row(ME, "0x" + "5" * 64, None), row(ME, SEEN, t - 50), row(ME, "0x" + "6" * 64, t)]
+                row(ME, "0x" + "5" * 64, None), row(ME, SEEN, t), row(ME, "0x" + "6" * 64, t + 50)]
         if kind == "late" and len(self.server.asked) < 2: rows = rows[:5]
         how, _, s = kind.partition(":"); time.sleep(6 if kind == "hangs" else float(s) if how == "slow" else 0)
         body = {"garbage": "<html>", "list": "[1]", "odd": json.dumps({"data": [None, 7]}), "none": json.dumps({"data": rows[:5]})}.get(kind, json.dumps({"data": rows}))
