@@ -111,6 +111,7 @@ class S(unittest.TestCase):
         self.ledger("batch.db", *[(i, "settled") for i in ids[1:]]); self.assertEqual(self.look(f)[:3] + self.look(f)[-1:], [0, 4, 0, 0])
         rc, out = self.start([], "batch"); self.assertEqual((rc, self.runs()), (0, [])); self.assertIn("batch: nothing to run.", out)
     def test_one_start_never_opens_more_than_it_said(self):
+        self.env["TEST_ARGS"] = json.dumps(json.loads(self.env["TEST_ARGS"]) + ["--per-miner", "99"])     # the picks are random: with the limit of 3, two full miners can end a run early
         for n, ledger in ((4, 4), (4, 8)):                                  # every session fails: no more than one per line, and the next start may try again
             rc, out = self.start([(self.ASK, b"y\r")], "batch", FAKE_MODE="fail", FLOP_PW=PW); self.assertEqual(self.opened(), ledger, out); self.assertIn(f"Up to {n} FLOP", out)
         with open(os.path.join(self.d, "jobs.jsonl"), "w") as f: [f.write(json.dumps({"id": f"mine-{i}", "prompt": "Summarise: " + "text " * 50}) + "\n") for i in range(3)]
