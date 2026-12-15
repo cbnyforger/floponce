@@ -12,6 +12,27 @@ Thanks for helping. A few rules keep this tool safe to run with real testnet FLO
 - No secrets, wallet files or ledgers in commits. `*.db` and files named `*wallet*.json` or `*keystore*.json` are
   git-ignored; keep any other keystore outside the repo.
 
+## How to contribute: pull requests
+
+1. **Open an issue first** for anything bigger than a typo or a small fix: say what you want to change and why. A short
+   agreement up front saves a rewrite later. Changes to the run loop or the ledger always start with an issue.
+2. **Fork the repo and branch from `main`.** Name the branch after the change, e.g. `fix/held-line-message`,
+   `feat/parallel-runs`, `docs/examples`.
+3. **Keep a pull request to one change.** Small PRs get reviewed faster. Don't mix a refactor with a behaviour change.
+4. **Add or update a test** in `tests/` for every behaviour change. Tests must stay offline: use the fake CLI and indexer
+   in `tests/test_floponce.py`. Never put a wallet, a keystore or a real channel in a test.
+5. **Run the tests** (below) and **dry-run** any change to `run` against the public indexers:
+   `python3 floponce.py run jobs.jsonl --keystore none --dry-run --max-waits 0`. A dry run opens nothing.
+6. **Open the pull request** against `main` and fill in the template: what changed, why, how you tested it, and whether
+   it can change what gets paid.
+7. **Review and merge.** A maintainer reviews every PR; CI runs the tests on Python 3.10 and 3.12. A PR that touches
+   paying, the ledger or the guards needs a test that shows a line still can't be paid twice. PRs are squash-merged.
+
+Spent testnet FLOP can't be refunded by a fix. If you find a bug that can pay twice or pass `--cap`, open an issue
+right away (no exploit details needed beyond the steps) and stop using the affected version.
+
+## Tests
+
 Run the tests before a pull request:
 
 ```

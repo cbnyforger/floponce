@@ -180,7 +180,8 @@ def cmd_run(a):
 def cmd_status(a):
     c = db(a.db)
     for s, n, e in c.execute("SELECT state, count(*), coalesce(sum(escrow),0) FROM attempts GROUP BY state"): print(f"{s:9} {n:4}  {e:g} FLOP escrow")
-    print(f"distinct miners {c.execute('SELECT count(DISTINCT miner) FROM attempts WHERE state != \"noffer\"').fetchone()[0]}")
+    n = c.execute("SELECT count(DISTINCT miner) FROM attempts WHERE state != 'noffer'").fetchone()[0]
+    print(f"distinct miners {n}")
     for lid, ch, d in c.execute("SELECT line, channel, detail FROM attempts WHERE state IN ('unknown','opening')"):
         print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Check it (`flop channel ...`), then `resolve {lid} --settled|--retry`")
 
