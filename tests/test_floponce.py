@@ -698,8 +698,11 @@ class V(unittest.TestCase):
                         else: self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
     def keyed(self, name, mode="live", lines=8, stop_file="x", asked=False, clear=False):
         """view() with the keys of a terminal; clear: c was pressed on this very screen."""
-        k = self.f.Keys(stop_file); k.fd, k.asked = 0, asked; shown = {}; view = self.f.view
-        def capture(s, m): k.seen = s["attempts"]; clear and k.press("c"); return view(s, m, k)
+        k = self.f.Keys(stop_file); k.fd = 0; view = self.f.view
+        def capture(s, m):
+            k.seen = s["attempts"]; clear and k.press("c"); rs = s["status"]
+            if asked and rs and self.f.ASKED not in (rs.get("note") or ""): rs["note"] = f"{rs['note']}; {self.f.ASKED} 12:00:00; it is finishing its sessions"
+            return view(s, m, k)
         with unittest.mock.patch.object(self.f, "view", capture): return self.state(name, mode, lines)
     def test_the_footer_lists_the_keys_that_do_something_and_fits(self):
         for name, (_, _, title) in self.STATES.items():

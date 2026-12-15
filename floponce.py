@@ -229,6 +229,7 @@ class WalletLock:
         except OSError: pass
 
 WALLET_BUSY = "another program is using this wallet; starts when it finishes"
+ASKED = "asked the other program at"
 def wait_for_wallet(c, lock, line, limit, keys):
     """Wait until no other program uses the wallet; False after `limit` s. The live view counts the wait, and its key k asks
     the other program to finish (--wallet-stop-file)."""
@@ -574,7 +575,8 @@ def view(s, mode="watch", keys=None):
     v["keys"] = []                                         # the other keys: (key, what it does, whether a press does something now)
     if v["key"] and keys and keys.fd is not None:
         if mode == "live" and phase == "waiting_wallet" and keys.stop_file:
-            v["keys"].append(("k", "asked for the wallet", False) if keys.asked else ("k", "ask for the wallet", True))
+            # from the note, as in INFO: both texts change in the same frame
+            v["keys"].append(("k", "asked for the wallet", False) if f"; {ASKED} " in (rs.get("note") or "") else ("k", "ask for the wallet", True))
         v["keys"].append(("c", "clear the log", True))
     return v
 
@@ -839,7 +841,7 @@ class Keys:
     Also what the keys of a live view did: c clears the LOG of this screen (only `mark` changes, never the ledger), and k asks
     the program that holds the wallet to finish, by creating --wallet-stop-file."""
     def __init__(self, stop_file=None):
-        self.fd = self.old = self.t = self.mark = self.error = None; self.stop_file, self.asked, self.seen = stop_file, False, []
+        self.fd = self.old = self.t = self.mark = self.error = None; self.stop_file, self.seen = stop_file, []
         self.ask, self.done, self.sigs, self.draw = threading.Event(), threading.Event(), [], lambda: None
     def __enter__(self):
         fd = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
@@ -895,9 +897,9 @@ class Keys:
         if pressed:
             try: open(self.stop_file, "a").close(); self.error = None
             except OSError as e: self.error = type(e).__name__
-        try: at = os.stat(self.stop_file).st_mtime; self.asked = True
-        except OSError: self.asked = False; return f"could not ask the other program ({self.error})" if self.error else None
-        return f"asked the other program at {clock(at)}; it is finishing its sessions"
+        try: at = os.stat(self.stop_file).st_mtime
+        except OSError: return f"could not ask the other program ({self.error})" if self.error else None
+        return f"{ASKED} {clock(at)}; it is finishing its sessions"
     def redraw(self):
         try: self.draw()
         except Exception: pass                             # the view redraws itself every second anyway
