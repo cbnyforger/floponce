@@ -450,10 +450,10 @@ class V(unittest.TestCase):
         for mode, badge in (("live", "PAID RUN"), ("watch", "READ-ONLY: SPENDS NOTHING")):
             v = self.session(mode=mode); out = "\n".join(self.text(v)); squeezed = " ".join(out.split())
             self.assertIn(" IN SESSION ", out); self.assertIn(badge, out); self.assertEqual("SPENDS NOTHING" in out, mode == "watch")
-            want = [v["db"], v["model"], v["clock"], v["progress"], ", ".join(t for t, _ in v["counts"]), " ".join(v["key"])]
+            want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"])]
             want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [t for _, _, t in v["log"]] + [x for m in v["miners"] for x in m]
             want += ["".join(t for t, _ in ps) for ps, _ in v["info"]]
-            for r in v["rows"]: want += [f"{r['line']} {'□' if r['state'] in ('not run', 'refused', 'skipped') else '■'} {r['state']} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
+            for r in v["rows"]: want += [f"{r['line']} {'□' if r['state'] in ('not run', 'refused', 'skipped') else '■'} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
             for x in want: self.assertIn(" ".join(x.split()), squeezed)
             self.assertRegex(out, r"line-1 +" + self.f.clock(9000) + r" +2:12 / 30:00 +5MinerAb +0\.9 FLOP +1/3")
         done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", cap=2, tries=3)))
@@ -490,6 +490,21 @@ class V(unittest.TestCase):
     def test_one_tile_helper_for_lines_and_time(self):
         f = self.f; self.assertEqual(f.tiles(["settled", "in session", "not run"], 3), f.tiles(["used", "current", "left"], 3))
         self.assertEqual(f.tiles(["settled", "not run"], 4), [("■", ""), ("■", ""), ("□", "tile"), ("□", "tile")]); self.assertEqual(f.tiles([], 0), [])
+    def test_a_line_that_has_not_run_is_shown_as_queued(self):
+        st = dict(phase="stopped", stop_reason="end of the job file", cap=20, tries=3, lines=json.dumps([{"id": i, "guard": None} for i in ("a", "not run", "c")]))
+        done = self.f.view(self.snap([dict(line="a")], st)); live = self.session()
+        self.assertEqual([r["state"] for r in done["rows"]], ["settled", "not run", "not run"])           # the view's own key stays
+        self.assertIn(("2 not run", "not run"), done["counts"])
+        for v, count in ((done, "1 settled, 2 queued"), (live, "2 queued")):
+            for w in (60, 72, 80, 100, 112, 160, 200):
+                for h in (16, 23, 40, 60, None):
+                    s = self.text(v, w, h); text = "\n".join(s); at = (count, w, h)
+                    self.assertLessEqual(max(map(len, s)), min(w, 132), at); self.assertNotRegex(re.sub(r"(?m)^not run ", "", text), "not run", at)
+                    for out in (text, "\n".join(self.f.plain(v, w + 1, h))):
+                        if v is done: self.assertRegex(out, r"\nc +queued +0/3 ", at)                    # the state column, not cut off
+                        if w >= 112 and h != 16: self.assertIn(count, out, at)
+        self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 "); self.assertIn("□ queued", "\n".join(self.text(done, 160)))     # and the legend
+        self.assertRegex("\n".join(self.text(done)), r"\nnot run +queued +0/3 ")                            # a line's own id is never reworded
     def test_every_style_has_a_colour(self):
         stopped = self.f.view(self.snap([dict(line="a", state="failed"), dict(line="b", state="opening")], dict(phase="stopped", cap=2, tries=3, fee=9, max_fee=1)))
         used = {st for v in (self.session(), self.session(mode="watch"), stopped) for ps in self.f.screen(v, 112) for _, st in ps} - {""}

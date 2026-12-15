@@ -565,6 +565,7 @@ STATE = {"in session": "cyan", "next": "cyan", "waiting": "cyan", "HELD": "AMBER
          "settled": "", "skipped": "grey", "not run": "grey"}
 STATE.update(used=STATE["settled"], current=STATE["in session"], left=STATE["not run"])       # time tiles look like the line tiles
 LIVE_STATE = dict(STATE, **{"in session": "CYAN", "failed": "red", "refused": "red"})        # the in-session screen
+def shown(t): return t.replace("not run", "queued")        # the screen's word for a line that has not run yet; view() keeps its key
 def mark(k, style=STATE):
     if k in ("not run", "refused", "skipped", "left"): return ("□", "tile" if style[k] == "grey" else style[k])
     return ("■", style[k])
@@ -621,13 +622,13 @@ def session_screen(v, cur, W, head, rule):
     bar = []                                               # time used, not progress: the CLI reports nothing until it exits
     if t:
         pct = f"{100 * t[0] // t[1]}%"; bar = [[("TIME USED: ", "grey")] + time_tiles(*t, max(1, room - 13 - len(pct))) + [("  ", ""), (pct, "b")]]
-    counts = [p for i, (c, k) in enumerate(v["counts"]) for p in ((", " if i else "", "grey"), (c, LIVE_STATE[k] or "grey"))]
+    counts = [p for i, (c, k) in enumerate(v["counts"]) for p in ((", " if i else "", "grey"), (shown(c), LIVE_STATE[k] or "grey"))]
     one_row = [(v["progress"], ""), ("  ·  ", "grey")] + counts; foot = [one_row] if size(one_row) <= room else [one_row[:1], counts]
     sq = v["squares"]; n_sq = min(len(sq), 40, room - size(foot[0]) - len("LINES  " + "   "))
     if n_sq > 0: foot[0] = [("LINES  ", "grey")] + tiles(sq, n_sq, LIVE_STATE) + [("   ", "")] + foot[0]
     def row(r):
         off = r["state"] in ("not run", "skipped"); st = LIVE_STATE[r["state"]]; dash = lambda t: [(t, "grey" if t == "–" else "")]
-        return dict(line=[(r["line"], "grey" if off else "b")], state=[(mark(r["state"], LIVE_STATE)[0] + " ", st.lower()), (r["state"], st)], try_=dash(r["try_"]),
+        return dict(line=[(r["line"], "grey" if off else "b")], state=[(mark(r["state"], LIVE_STATE)[0] + " ", st.lower()), (shown(r["state"]), st)], try_=dash(r["try_"]),
                     miner=dash(r["miner"]), max=flop(r["max"]), took=dash(r["took"]), tokens=dash(r["tokens"]), note=[(r["note"] or "–", "grey")])
     cells = [row(r) for r in rows]; want = max(4, max(size(c["note"]) for c in cells))
     names = dict(line="LINE", state="STATE", try_="TRY", miner="MINER", max="MAX FLOP", took="TOOK", tokens="TOKENS")
@@ -681,9 +682,9 @@ def screen(v, width, height=None, art=True):
         metrics[1] += [(val, "AMBER" if warn else "b"), (cell(unit, max(1, q - len(val))), "")]
     sq = v["squares"]; n = min(len(sq), 40)
     left = [("progress  ", "grey")] + tiles(sq, n) + [("   " if n else "", ""), (v["progress"], "")]
-    for i, (t, k) in enumerate(v["counts"]): left += [("  ·  " if not i else ", ", "grey"), (t, STATE[k] or "grey")]
+    for i, (t, k) in enumerate(v["counts"]): left += [("  ·  " if not i else ", ", "grey"), (shown(t), STATE[k] or "grey")]
     legend = [mark("settled"), (" settled   ", "grey"), mark("in session"), (" in session   ", "grey")] + \
-             ([mark("held"), (" held   ", "grey")] if "held" in sq else []) + [mark("not run"), (" not run", "grey")]
+             ([mark("held"), (" held   ", "grey")] if "held" in sq else []) + [mark("not run"), (" " + shown("not run"), "grey")]
     lw = min(18, max([4] + [len(r["line"]) for r in v["rows"]])); a = max(14, lw)
     airy = all(len(r["note"]) <= W - a - 81 for r in v["rows"]) and W - a - 81 >= 12            # else a tighter table: the notes need the room
     cols = (a, 16, 5, 20, 10, 12, 12) if airy else (lw, 10, 5, 8, 10, 7, 8); nw = max(4, W - sum(cols) - 6)
@@ -691,7 +692,7 @@ def screen(v, width, height=None, art=True):
         w = cols; s0 = [cell(c[0], w[0]) + "  ", cell(c[1], w[1]), cell(c[2], w[2], True) + "  ", cell(c[3], w[3]), cell(c[4], w[4], True),
                         cell(c[5], w[5], True), cell(c[6], w[6], True) + "  ", cell(c[7], nw)]
         return [(t, dim or (st if i == 1 else "grey" if x == "–" else "")) for i, (t, x) in enumerate(zip(s0, c))]
-    body = [row([r[k] for k in ("line", "state", "try_", "miner", "max", "took", "tokens", "note")], STATE.get(r["state"], "")) for r in v["rows"]]
+    body = [row([shown(r[k]) if k == "state" else r[k] for k in ("line", "state", "try_", "miner", "max", "took", "tokens", "note")], STATE.get(r["state"], "")) for r in v["rows"]]
     none = [[("–", "grey")]]
     miners = [[p for i, (m, d) in enumerate(v["miners"]) for p in ((("   " if i else "") + m + " ", ""), (d, "grey"))]] if v["miners"] else none
     log_ = [[(c + "  ", "grey"), (l, "b"), ("  " + t, "")] for c, l, t in v["log"]] or none

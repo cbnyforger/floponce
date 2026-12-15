@@ -155,10 +155,10 @@ SETTLED MAX                    CAP                             POOL             
 |   issue-3746   # settled       1/3    5Miner1b   1.0 FLOP    3:00       655    reply accepted    |
 |   issue-3745   # settled       1/3    5Miner3d   1.0 FLOP    3:10       702    reply accepted    |
 |   issue-3744   # settled       1/3    5Miner0a   1.0 FLOP    3:20       812    reply accepted    |
-|   issue-3748   . not run       0/3    -          -           -            -    -                 |
+|   issue-3748   . queued        0/3    -          -           -            -    -                 |
 |   ... 2 more lines                                                                               |
 +--------------------------------------------------------------------------------------------------+
-|   LINES  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 not run         |
+|   LINES  ####...   3 of 7 runnable lines finished  |  3 settled, 1 in session, 3 queued          |
 +--------------------------------------------------------------------------------------------------+
 
 -- RECENT MINERS  one session at a time, not parallel lanes ----------------------------------------
@@ -195,7 +195,8 @@ What the labels mean:
 - **`CLI TIME LIMIT`, `TIME USED` and `in session on ...: 2:13 of 30:00`**: the official CLI reports nothing while a
   session runs (open, serve and settle are one step), so this is elapsed time against the CLI's time limit (`--duration`
   + 600 s), not progress. `#` is the time used so far, `.` the time left.
-- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` not run or refused.
+- **`LINES`**: one tile per line of the job file (at most 40): `#` finished or in session, `.` queued or refused.
+- **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
 - **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
 - **`LIVE` / `STALE` / `DONE`**: the run's process is alive (its pid and start time match the ledger), gone without a
   stop record (a crash or a kill), or stopped. If a stopped or STALE run left held lines, INFO names them: a new run skips
