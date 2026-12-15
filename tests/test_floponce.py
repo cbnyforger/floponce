@@ -465,12 +465,12 @@ class V(unittest.TestCase):
                 self.assertIn(f"╭─  {title}  ─", out); self.assertEqual("IN SESSION" in out, name == "session")
                 want = [v["db"], v["model"], v["clock"], v["progress"], self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())]
                 want += [x for n, val, unit, _ in v["metrics"] for x in (n, f"{val} {unit}".strip())] + [t for _, _, t in v["log"]] + [x for m in v["miners"] for x in m]
-                want += ["".join(t for t, _ in ps) for ps, _ in v["info"]]
+                want += [self.f.said("".join(t for t, _ in ps)) for ps, _ in v["info"]]
                 for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']}", r["took"], r["tokens"], r["note"][:30]]
                 for x in want: self.assertIn(" ".join(x.split()), squeezed, (name, mode))
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
         for name, sentence in (("wallet", "starts when it finishes (1:24)"), ("capped", "│   cap of 4 opened sessions reached (" + self.f.clock(9000) + ")"),
-                               ("stale", "│   the run (pid "), ("between", "│   settled: settled "), ("starting", "│   starting ")):
+                               ("stale", "│   the run (pid "), ("between", "│   last session settled "), ("starting", "│   starting ")):
             self.assertIn(sentence, "\n".join(self.text(self.state(name))))
         self.assertRegex("\n".join(self.text(self.state("capped"))), r"│   SETTLED +HELD +FAILED +REFUSED +SKIPPED +QUEUED +│\n│   1 +1 +1 +1 +1 +3 +│")
     def test_every_state_fits_the_terminal(self):
@@ -484,7 +484,7 @@ class V(unittest.TestCase):
                         self.assertLessEqual(max(map(len, s)), W, at)
                         for l in s:
                             if l[:1] in tuple("│╭╰├"): self.assertEqual((len(l), l[-1]), (W, dict(zip("│╭╰├", "│╮╯┤"))[l[0]]), at)
-                        musts = [v["badge"][0], self.f.doing(v)[2][0][:30]]                   # the state line, whatever else goes
+                        musts = [v["badge"][0], self.f.said(self.f.doing(v)[2][0])[:30]]                   # the state line, whatever else goes
                         if (h or 60) >= 23: musts.append(f" {title} ")
                         if any(r["state"] == "HELD" for r in v["rows"]): musts += ["■ HELD", "line-3", "HELD: ", " FLOP at risk: check ", "resolve"]
                         if name == "wallet": musts.append("(1:24)")
@@ -500,6 +500,11 @@ class V(unittest.TestCase):
                     for name in ("between", "offers", "wallet", "pool", "fee"):
                         b = self.text(self.state(name, lines=lines), w, h); at = (name, lines, w, h)
                         self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), at)
+    def test_between_sessions_says_how_the_last_one_ended(self):
+        for w, h in ((60, 30), (112, 60)):
+            t = "\n".join(self.text(self.state("between"), w, h))
+            self.assertIn("last session settled", t); self.assertNotIn("settled: settled", t)
+
     def test_session_card_columns(self):
         order = ["LINE", "OPENED", "MINER", "TRY", "ESCROW CAP", "CLI TIME LIMIT"]; values = ["line-1", self.f.clock(9000), "5MinerAb", "1/3", "0.9 FLOP", "2:12 / 30:00"]
         for name, vals in (("session", values), ("wallet", ["line-1", "–", "–", "0/3", "–", "–"]), ("between", ["–"] * 6)):

@@ -598,6 +598,7 @@ def session_time(v):
         m = re.search(r" in session on .*: (\d+):(\d\d) of (\d+):(\d\d);", ps[0][0])
         if m:
             a, b, c, d = map(int, m.groups()); return (a * 60 + b, c * 60 + d) if c * 60 + d else None
+def said(t): return re.sub(r"^(\w+): \1$", r"last session \1", t)   # between sessions the ledger's note reads "settled: settled"
 def doing(v):
     """(title, its style, what the run does now) for the first card: the rows and the state line view() put in INFO, nothing else."""
     text, st = next(ps[0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
@@ -633,6 +634,7 @@ def screen(v, width, height=None, art=True):
     metrics = [columns([m[i] for m in ms], [max(w, size(a), size(b)) for w, (a, b) in zip((12, 14, 12, 6), ms)], W) for i in (0, 1)]
 
     # The first card: the session, or what the run does instead. Its height and columns are the same in every state.
+    v = dict(v, info=[([(said(ps[0][0]), *ps[0][1:])] + list(ps[1:]), standing) for ps, standing in v["info"]])
     title, title_st, now_ = doing(v); cur = next((r for r in rows if r["state"] == "in session"), None); t = session_time(v) if cur else None
     lw = min(18 if W >= 80 else 10, max([4] + [len(r["line"]) for r in rows])); tw = max([3] + [len(r["try_"]) for r in rows])
     if title in ("DONE", "STALE", "NO RUN STATUS"):
