@@ -206,3 +206,5 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Ru
 ## License
 
 MIT
+
+<p align="center"><img src="assets/floponce-header.png" alt="floponce: one ask → one op → paid once, full stop. A community tool for the FLOP testnet, not a FLOP Labs product." width="100%"></p>
