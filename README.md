@@ -97,6 +97,16 @@ python3 floponce.py status
 python3 floponce.py render --jobs jobs.jsonl --out results.md
 ```
 
+### Let an AI agent run it
+
+Do step 1 yourself, so that the password is set in your terminal and never in a chat. Then start your coding agent in the same
+terminal and tell it:
+
+> Read AGENTS.md, then run jobs.jsonl. At most 3 sessions and 1 FLOP per session. Show me the dry run first.
+
+[`AGENTS.md`](AGENTS.md) tells it which commands to use, when to ask you, and what never to touch. It uses the plain commands, not
+the live view; you can still follow along with `python3 floponce.py watch` in another terminal.
+
 ### Fees and a small wallet
 
 Every open costs a chain fee on top of the escrow, and the testnet multiplies that fee when it is busy. **The official CLI opens

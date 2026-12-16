@@ -1,0 +1,9 @@
+# floponce
+
+> Runs a file of prompts on the FLOP testnet and pays for each line once. A community tool, not a FLOP Labs product. It spends
+> the user's testnet FLOP, so read AGENTS.md before you run anything.
+
+- [AGENTS.md](AGENTS.md): how an AI agent runs it, the rules, and when to ask the user
+- [README.md](README.md): what it is, the quick start, every command and option
+- [docs/REFERENCE.md](docs/REFERENCE.md): what a run does step by step, outcomes, held lines, refunds
+- [examples/README.md](examples/README.md): job files to start from

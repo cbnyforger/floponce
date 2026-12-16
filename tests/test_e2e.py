@@ -15,7 +15,7 @@ def address(key):
     while n: n, i = divmod(n, 58); out = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[i] + out
     return out
 KEY = b"floponce test wallet: not a key!"; PW, ME = "correct horse 7351", address(KEY)
-FILES = ("start.py", "floponce.py", "floponce_ui.py", "jobs.jsonl", "my-testnet-wallet.example.json", "README.md")
+FILES = ("start.py", "floponce.py", "floponce_ui.py", "jobs.jsonl", "my-testnet-wallet.example.json", "README.md", "AGENTS.md", "llms.txt")
 
 # The official CLI 0.12.1 as far as floponce uses it, with its own error texts. What it does is in the file `cli` of the world: a mode for every
 # session, or one per call, the last one for all that follow.
@@ -195,6 +195,23 @@ class E2E(unittest.TestCase):
                 self.assertEqual(rc, int("isn't held" in out and "resolve" in c), f"{f}: {c}\n{out[-1500:]}"); self.assertNotIn("Traceback", out, c)
         self.assertGreater(len(done), 20); self.assertTrue(all(n == 1 for n in w.paid().values()))
         self.assertEqual(w.sh('chmod +x floponce.py && mkdir -p ~/.local/bin && ln -s "$PWD/floponce.py" ~/.local/bin/floponce && PATH=~/.local/bin:$PATH floponce watch')[0], 0)
+    def test_an_agent_runs_agents_md_word_for_word_without_a_terminal(self):
+        w = self.world(jobs=1); ready, dry, run, status, tail, export = commands(w.text("AGENTS.md"))
+        self.assertEqual(w.sh(ready)[:2], (0, "ready\n")); self.assertEqual(w.sh(ready, FLOP_PW="")[:2], (1, ""))
+        rc, out, err = w.sh(dry); self.assertEqual(rc, 0, err); self.assertIn("DRY line-1", out); self.assertIn("fee multiplier now: 1.5x", out); self.assertEqual(w.read("calls"), [])
+        self.assertEqual(run.split(" > ")[0], "nohup " + dry.replace("python3 ", "python3 -u ").replace(" --dry-run", ""))      # the user said yes to exactly this
+        self.assertEqual(w.sh(run + " wait $!")[0], 0); self.assertEqual(list(w.paid().values()), [1])
+        self.assertIn("settled      1  ", w.sh(status)[1]); rc, out, err = w.sh(tail); self.assertEqual(rc, 0); self.assertIn("line-1", out); self.assertNotIn(PW, out)
+        self.assertEqual(w.sh(export)[0], 0); row = json.loads(w.text("results.jsonl")); self.assertEqual(list(row), ["id", "state", "model", "channel", "settle_tx", "reply"]); self.assertIn("A fine answer", row["reply"])
+        w.sh(run + " wait $!"); self.assertEqual(list(w.paid().values()), [1])                    # started twice, paid once
+        w = self.world(jobs=1); w.mode("wait:30"); w.sh(run + " echo $! > pid"); w.until(lambda: w.read("opened")); w.sh("kill $(cat pid)")      # `kill` works under nohup, and holds the line
+        w.until(lambda: "HELD line-1" in w.sh(status)[1]); self.assertEqual(w.states(), [("line-1", "opening")]); self.assertFalse(w.read("paid"))
+    def test_the_files_for_agents_link_only_to_what_exists(self):
+        for f in ("AGENTS.md", "llms.txt"):
+            links = re.findall(r"\]\(([^)]+)\)", pathlib.Path(ROOT, f).read_text(encoding="utf-8")); self.assertGreater(len(links), 3, f)
+            for l in links:
+                path, _, part = l.partition("#"); text = pathlib.Path(ROOT, path).read_text(encoding="utf-8")
+                if part: self.assertIn(part, [re.sub(r"[^\w\- ]", "", h).strip().lower().replace(" ", "-") for h in re.findall(r"^#+ (.*)$", text, re.M)], l)
     def test_a_wallet_that_cant_be_used_stops_the_run_and_costs_no_try(self):
         for cmd, env, says in ((RUN, dict(FLOP_PW="wrong"), "incorrect password"), (RUN, dict(FLOP_PW=""), "FLOP_PW"), (RUN.replace(" --password-env FLOP_PW", ""), {}, "--password-env"), (RUN.replace("my-testnet", "no"), {}, "no-wallet.json")):
             w = self.world()

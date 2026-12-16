@@ -8,6 +8,7 @@ my-testnet-wallet.json
 !my-testnet-wallet.example.json
 results*.md
 results*.jsonl
+run.log
 __pycache__/
 .venv/
 wallet.lock/
