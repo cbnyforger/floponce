@@ -746,7 +746,7 @@ def cmd_check(a):
         n[how] += 1; esc = f"{x['escrow'] or 0:g} FLOP"
         print(f"{x['line']}: " + {"paid": f"PAID, but no reply was received. The line is done.", "refunded": f"REFUNDED: {esc} came back. The next run tries the line again.",
               "gave up": f"still HELD. The miner gave up; claim the {esc} back, then check again.", "open": "still HELD. Nothing final on the chain yet.",
-              "no answer": "still HELD. The explorer gave no answer; try again.", "key": "still HELD. Its work key isn't in this registry: pass the --registry of its run.",
+              "no answer": "still HELD. The explorer gave no answer; try again.", "key": "still HELD. Its work key isn't in this registry: pass the --registry of its run. If that was it, look yourself, then `resolve`.",
               None: f"still HELD. It's not certain which channel was its own; look yourself, then `resolve {x['line']} --settled|--retry`."}[how])
     print(f"{len(rows)} held: {n['paid']} paid, {n['refunded']} refunded, {len(rows) - n['paid'] - n['refunded']} still held.")
 

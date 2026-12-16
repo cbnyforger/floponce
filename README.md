@@ -107,7 +107,7 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
   | The chain shows | The line becomes |
   |---|---|
   | The miner was paid | **paid**: done, even if no reply came |
-  | The whole escrow came back | **refunded**: the next run tries it again |
+  | The whole escrow came back | **refunded**: tried again when a run next reaches that line |
   | Nothing final yet | still **held** |
 
   A refund doesn't come by itself: [your wallet has to claim it](docs/REFERENCE.md#what-a-run-does). If you know better
@@ -148,7 +148,7 @@ When the chain shows how a held line ended, that line moves on by itself:
 
 <p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in a later run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
 
-`paid` is done, `refunded` runs again in the next run, and `HELD` still waits ([what each one means](#before-you-spend)). This
+`paid` is done, `refunded` is tried again when a run next reaches that line, and `HELD` still waits ([what each one means](#before-you-spend)). This
 picture has made-up data too.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see

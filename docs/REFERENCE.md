@@ -212,7 +212,7 @@ What the labels mean:
   a session can cost less. The chain has the real figures.
 - **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed, held and refunded lines count.
 - **`paid` and `refunded`** (next to `settled`, `HELD` and the others): what [the chain showed](#held-lines) about a held line. `paid`
-  is done without a reply; `refunded` runs again in the next run.
+  is done without a reply; `refunded` is tried again when a run next reaches it.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check. `INFO` names the multiplier above
   which the run waits (`--max-fee-multiplier`).
 - **`MODEL` and `DB`**: the model the run buys, and the file name of its ledger.
