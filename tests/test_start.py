@@ -51,7 +51,7 @@ class S(unittest.TestCase):
     def runs(self, cmd="run"): return [x for x in map(json.loads, Path(self.argv).read_text().splitlines()) if cmd in x[0]] if os.path.exists(self.argv) else []
     def ledger(self, name, *rows):
         """A ledger with one attempt (line, state) per row, made by floponce itself."""
-        subprocess.run([sys.executable, base.TOOL, "--db", os.path.join(self.d, name), "status"], capture_output=True, check=True); c = sqlite3.connect(os.path.join(self.d, name))
+        Path(self.d, name).touch(); subprocess.run([sys.executable, base.TOOL, "--db", os.path.join(self.d, name), "status"], capture_output=True, check=True); c = sqlite3.connect(os.path.join(self.d, name))
         c.executemany("INSERT INTO attempts(line, ts, miner, model, escrow, state) VALUES(?, 1, '5MinerOld', 'qwen/qwen3-14b', 1.0, ?)", rows); c.commit(); c.close()
     def ids(self, name): return [json.loads(l)["id"] for l in Path(self.d, "examples", name + ".jsonl").read_text().splitlines()]
     MENU, ASK, PASSWORD = "Number, or q to quit", "[y/N] ", "Wallet password: "
@@ -78,7 +78,7 @@ class S(unittest.TestCase):
         for body in (text, "{broken\n", None):                              # fully paid, broken, missing
             own.write_text(body) if body else own.unlink()
             rc, out = self.start([(self.MENU + ": ", b"\r"), (self.MENU + ": ", b"q\r")]); self.assertEqual(rc, 0, out); self.assertIn("Type a number from 1 to ", out)
-            if body and "broken" in body: self.assertIn("Skipped jobs.jsonl: jobs.jsonl: every line must be a JSON object", out)
+            if body and "broken" in body: self.assertIn("Skipped jobs.jsonl: jobs.jsonl:1: not a line of JSON", out)
         self.assertEqual(self.runs(), [])
     def test_menu_shows_what_each_file_would_cost(self):
         self.ledger("batch.db", (self.ids("batch")[0], "settled"), (self.ids("batch")[1], "unknown")); Path(self.d, "probe.db").write_text("not a ledger")

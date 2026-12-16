@@ -33,6 +33,7 @@ python3 start.py --dry-run     # stop after the dry run
 - If a line has a `key`, it uses the registry `work.db` ([work keys](#work-keys-one-list-of-paid-work-for-several-tools)).
 - If `examples/my-miners.txt` exists, its miners are never paid.
 - It doesn't use a wallet lock. If another program signs with the same wallet, use `floponce.py` with `--wallet-lock`.
+- If the wallet can't be opened or can't pay, or `npx` is missing, the run stops at once and exits 1.
 - Without a terminal it asks nothing and runs nothing: it prints the `floponce.py` command for the same run and exits 2.
 
 The plain commands, for your own limits or a job without a terminal (the README lists
@@ -64,9 +65,9 @@ For each line, in order:
 | Outcome | Meaning | Next |
 |---|---|---|
 | `settled` | channel settled, reply stored (or paid on the chain, but no reply received) | line done, never paid again |
-| `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
-| `failed` | no channel opened | retry on another miner, up to `--tries` |
-| `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up) | **held** until the chain shows how it ended, or you `resolve` it |
+| `noffer` | nothing opened: offer gone, the CLI refused on fees, or it couldn't start or open the wallet | try another offer (doesn't count as a try or toward the cap); the last two stop the run |
+| `failed` | no channel opened | retry on another miner, up to `--tries`; if the wallet can't pay, the run stops, because an open that fails on the chain still costs its fee |
+| `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up), or the CLI broke off and nobody can say whether a channel exists | **held** until the chain shows how it ended, or you `resolve` it |
 | `refunded` | a held session whose whole escrow came back, as the chain shows | the next run tries another miner (doesn't count as a try, but counts toward the cap) |
 
 While a session runs, the run asks the block explorer every 30 seconds what became of its channel, and once or twice more
@@ -106,7 +107,7 @@ least 1/`--ratio` of the prompt, and not a copy of the prompt. There is no judge
 
 ```
 python3 floponce.py miners                                    # free: the miners on offer, with their recent history
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --pick fast
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --pick fast
 ```
 
 By default a run picks at random from the eligible offers. With `--pick fast` it picks miners that settled fast more often.
@@ -129,7 +130,7 @@ The history comes from the public explorer (testnet.flopscan.io). It is not a pr
 
 ## Job file fields
 
-One JSON object per line. `id` and `prompt` are required. `id` must be unique and stable: it is what makes a line "paid
+One JSON object per line, in UTF-8. Empty lines and lines that begin with `#` are skipped. `id` and `prompt` are required. `id` must be unique and stable: it is what makes a line "paid
 once". `max_tokens`, `title`, `url` and `key` are optional; `title` and `url` appear on the rendered page.
 
 ```json
@@ -141,6 +142,8 @@ once". `max_tokens`, `title`, `url` and `key` are optional; `title` and `url` ap
 ```
 python3 examples/github_digest.py --repo flop-labs/network --n 15 --skip-author your-login > digest.jsonl
 ```
+
+It needs the [GitHub CLI](https://cli.github.com), `gh`, logged in.
 
 ## Work keys: one list of paid work for several tools
 
@@ -159,7 +162,9 @@ prompts or replies. Pick keys that change when the work should be bought again (
   the run compares the answer with the public address in your keystore file. The id is for the link in the live view and for a
   line that ends up held. If the CLI fails without naming a channel, the run asks once more (10 s at most): if your wallet did
   open one with that miner since the attempt began, the line is **held**, not tried again, so it can't be paid twice. Without
-  an answer in that time the line counts as failed, as it does with `--no-explorer`, which turns the questions off. After a
+  an answer in that time, or with `--no-explorer`, which turns the questions off, the CLI's own words decide: if it reported an
+  error and no channel, the line counts as failed. If it broke off without a report (a crash, half an answer), the line is
+  **held**, unless the explorer already shows sessions that were opened later and still none of yours with that miner. After a
   refused open there is no such question.
 - One run per ledger at a time (a lock file next to the `--db` enforces it).
 - If another program signs with the same wallet, share a lock folder with it: `--wallet-lock DIR`. The run waits while the
@@ -182,7 +187,7 @@ The tool runs `npx @flop-labs/cli@0.12.1`. Set `FLOPONCE_CLI_VERSION` to pin ano
 ```
 python3 floponce.py watch                      # floponce.db in this directory; q or Ctrl-C quits
 python3 floponce.py watch --db other.db        # another ledger
-python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --live   # the same view, of this run
+python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --live   # the same view, of this run
 python3 floponce.py                            # bare, in a terminal, with an existing floponce.db: the same view
 ```
 
@@ -236,9 +241,12 @@ What the labels mean:
 - **`STATUS`** begins with **`LIVE`**, **`STALE`** or **`DONE`**: the run's process is alive (its pid and start time match the
   ledger), gone without a stop record (a crash or a kill), or stopped, with the reason. Then, on the same row if it fits, how
   many lines ended in each state. Under it are the time of the last event and what the run does now.
-- **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
-  wallet's channels, then `resolve` each line. If a stopped or STALE run left held lines, STATUS names them: a new run skips
-  them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+- **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up. The run [asks the chain](#held-lines)
+  about them; what that can't settle is yours to look up and `resolve`. If a stopped or STALE run left held lines, STATUS names
+  them, and a new run asks again. Ctrl-C during a session leaves that line held, and the view says so.
+- **`REFUNDS: 0.9 FLOP to claim (1 line)  ·  1.4 FLOP came back (2 sessions)`**: only if there is something to say. To claim is the
+  escrow of held lines whose miner gave up before any work: [your wallet has to claim it](#held-lines). What came back is the
+  escrow of refunded sessions whose line hasn't opened a new one yet. Chain fees don't come back.
 - **`INFO`** begins with up to three sentences from the ledger. Each appears once there is enough to go by:
   - `3 of 4 failures: miner timed out.` The most common cause of the failed tries, once it came up twice. Held lines and refused
     opens are not failures. A cause that floponce doesn't know is not named; the CLI's own words are in `LOG`.

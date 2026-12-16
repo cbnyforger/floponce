@@ -16,7 +16,7 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never pay a line twice: a line with a settled session is done, a line whose outcome is unknown is held until the chain shows it.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, atexit, collections, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
+import argparse, atexit, collections, errno, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
@@ -26,6 +26,7 @@ GN_PER_TOKEN = {"qwen3-32b": 66, "qwen3-30b-a3b": 6, "qwen3-coder-30b-a3b": 6, "
                 "qwen3-8b": 17, "qwen2.5-7b": 16, "qwen2.5-coder-7b": 16, "qwen3-4b": 8, "qwen3-1.7b": 4}
 UA = "floponce/0.1 (+https://github.com/cbnyforger/floponce)"
 DEFAULT_RPC = "https://testnet.flop.network"
+CLI_FEE = 50                                               # the official CLI refuses to open above this fee multiplier, and has no option for it
 EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
 LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
 CHECK, GRACE, AGAIN = 30, 60, 15                           # s between two looks at that channel; from a miner's giving up to the second look; before asking again if it was paid
@@ -40,7 +41,7 @@ def fee_multiplier(rpc):
         body = json.dumps({"id": 1, "jsonrpc": "2.0", "method": "state_getStorage", "params": [FEE_KEY]}).encode()
         req = urllib.request.Request(rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
         r = json.load(urllib.request.urlopen(req, timeout=15)).get("result")
-        return int.from_bytes(bytes.fromhex(r[2:]), "little") / 1e18 if r else 1.0
+        return int.from_bytes(bytes.fromhex(r[2:]), "little") / 1e18 or None
     except Exception:
         return None
 
@@ -75,7 +76,18 @@ STATUS_COLS = ("pid INTEGER, started_ts INTEGER, updated_ts INTEGER, phase TEXT,
 STATUS_NEW = (("pick", "TEXT"), ("typical", "INTEGER"), ("chain", "TEXT"))        # how the miners are picked; of the one in session: the usual settlement time, s, and the state of its channel
 
 def db(path):
-    c = sqlite3.connect(path, isolation_level=None); c.execute("PRAGMA journal_mode=WAL")
+    """The ledger, created or brought up to date. A file that can't be one is left as it is, and ends the command with a sentence."""
+    try:
+        c = sqlite3.connect(path, isolation_level=None); tables = {n for n, in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables and "attempts" not in tables: sys.exit(f"{path} is another program's SQLite file, not a floponce ledger")
+        return tables_of(c)
+    except sqlite3.Error as e: sys.exit(f"can't use {path} as the ledger: {e}")
+def ledger(a):
+    """The ledger for a command that has nothing to do without one: a typo in --db never makes an empty one."""
+    if not os.path.isfile(a.db): sys.exit(f"no ledger at {a.db}: start a run first, or pass --db")
+    return db(a.db)
+def tables_of(c):
+    c.execute("PRAGMA journal_mode=WAL")
     c.execute("""CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY, line TEXT, ts INTEGER, miner TEXT, model TEXT,
                  escrow REAL, indexer TEXT, state TEXT, channel TEXT, settle_tx TEXT, reply TEXT, detail TEXT, prompt_chars INTEGER)""")
     c.execute(f"CREATE TABLE IF NOT EXISTS run_status(id INTEGER PRIMARY KEY, {STATUS_COLS})")
@@ -112,9 +124,11 @@ def reply_check(reply, prompt, ratio, min_chars):
 # the same step as the ledger's "opening" row, so a rebuilt job file with new ids, a second ledger, or another tool that
 # uses the same registry can never pay the same work twice. Only keys and states are stored, never prompts or replies.
 def registry(path):
-    r = sqlite3.connect(path, isolation_level=None, timeout=30); r.execute("PRAGMA journal_mode=WAL")
-    r.execute("CREATE TABLE IF NOT EXISTS work(key TEXT PRIMARY KEY, tool TEXT, line TEXT, ts INTEGER, state TEXT)")
-    return r
+    try:
+        r = sqlite3.connect(path, isolation_level=None, timeout=30); r.execute("PRAGMA journal_mode=WAL")
+        r.execute("CREATE TABLE IF NOT EXISTS work(key TEXT PRIMARY KEY, tool TEXT, line TEXT, ts INTEGER, state TEXT)")
+        return r
+    except sqlite3.Error as e: sys.exit(f"can't use {path} as the registry: {e}")
 def claim(r, key, line):
     """True if this run now holds the key; False if any tool has claimed it (opening, unknown or settled)."""
     try:
@@ -132,29 +146,36 @@ def offers(indexers, model, max_flop, duration):
     for ix in indexers:
         try:
             req = urllib.request.Request(f"{ix.rstrip('/')}/api/session-offers?limit=500", headers={"User-Agent": UA})
-            d = json.load(urllib.request.urlopen(req, timeout=20))
+            d = json.load(urllib.request.urlopen(req, timeout=20)); d = (d.get("offers") or d.get("data") or []) if isinstance(d, dict) else d
+            if not isinstance(d, list): raise ValueError("the answer has no list of offers")
         except Exception as e:
             log(f"offers from {ix} unavailable: {e}"); continue
-        for x in (d.get("offers") or d.get("data") or []) if isinstance(d, dict) else d:
-            o = x.get("offer") or {}; m = o.get("miner"); slug = x.get("model_slug") or x.get("model")
-            if not m or not slug or not x.get("endpoint") or x.get("routable") is False or x.get("capacity_fits") is False: continue
-            if slug.lower().split("/")[-1] != model.lower().split("/")[-1]: continue
-            if int(o.get("maxDuration") or 0) < duration: continue
-            esc = math.ceil(round(int(o.get("minEscrow") or 0) / 1e18 * 10, 6)) / 10      # round up to 0.1 FLOP
+        for x in d:
+            try:
+                o = x.get("offer") or {}; m = o.get("miner"); slug = x.get("model_slug") or x.get("model"); to = x.get("endpoint")
+                if not all(isinstance(v, str) and v for v in (m, slug, to)) or x.get("routable") is False or x.get("capacity_fits") is False: continue
+                if slug.lower().split("/")[-1] != model.lower().split("/")[-1]: continue
+                if int(o.get("maxDuration") or 0) < duration: continue
+                esc = math.ceil(round(int(o.get("minEscrow") or 0) / 1e18 * 10, 6)) / 10      # round up to 0.1 FLOP
+            except (AttributeError, TypeError, ValueError, OverflowError): continue           # not an offer
             if esc > max_flop: continue
-            out.append(dict(miner=m, model=slug, endpoint=x["endpoint"], indexer=ix, escrow=max(esc, 0.1)))
+            out.append(dict(miner=m, model=slug, endpoint=to, indexer=ix, escrow=max(esc, 0.1)))
     seen, uniq = set(), []
     for o in out:                                          # one offer per miner (first indexer listed wins)
         if o["miner"] not in seen: seen.add(o["miner"]); uniq.append(o)
     return uniq
 
 # ---------- one session ----------
+class NotStarted(Exception):
+    """The CLI never ran, so nothing can have been opened."""
 def run_cli(cmd, limit, gone=None):
     """Run the CLI in a process group of its own and leave nothing of it behind. npx starts the real CLI as its own child, so
     stopping npx alone would leave a program that can still sign with the wallet. Once the event `gone` is set, the CLI is stopped
     before its time limit; what it printed until then is returned, since it may have settled at the last moment."""
     end = time.monotonic() + limit
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, start_new_session=True) as p:
+    try: p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError) as e: raise NotStarted(NO_NODE if cmd[0] == "npx" and isinstance(e, FileNotFoundError) else f"can't start {cmd[0]}: {e}") from e
+    with p:
         try:
             while True:
                 left = max(0, end - time.monotonic())
@@ -245,7 +266,7 @@ class Lookup:
     No answer, or a wrong one, is the same as no lookup."""
     def __init__(self, path, aid, miner, me):
         self.path, self.aid, self.miner, self.me, self.since = path, aid, miner, me, now()
-        self.over, self.until, self.t, self.gone, self.channel = threading.Event(), None, None, threading.Event(), None
+        self.over, self.until, self.t, self.gone, self.channel, self.none = threading.Event(), None, None, threading.Event(), None, False
         if not me: return
         try: t = threading.Thread(target=self.run, daemon=True); t.start(); self.t = t
         except Exception: pass                             # the session goes on without it
@@ -284,18 +305,27 @@ class Lookup:
                 others = {ch for ch, in c.execute("SELECT channel FROM attempts WHERE id != ?", (self.aid,))}      # whatever this computer's clock says
                 mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == self.me and channel_url(x.get("channelId"))
                         and x["channelId"] not in others and x["openedAt"] >= self.since * 1000]
+                self.none = bool(rows) and not mine        # (an empty list says nothing about a miner that has offers out)
                 if not mine or time.monotonic() > until: return False
                 if not c.execute("UPDATE attempts SET channel=?, sure=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], 1 if len(mine) == 1 else None, self.aid)).rowcount: return False      # a later one is another open
                 self.channel = mine[0][1] if len(mine) == 1 else None      # two opens at once: which one is ours is not sure enough to stop the CLI
                 return True
             finally: c.close()
         except Exception: return False
-    def end(self, failed):
+    def end(self, failed, mute=False):
         """The CLI is done. If it failed without naming a channel, ask once more. One deadline holds for that question and for one that is
-        still under way, so the thread has written its answer, or never will, before the line is stored and can be tried again."""
+        still under way, so the thread has written its answer, or never will, before the line is stored and can be tried again. mute: it
+        didn't even say that it failed. -> whether there is surely no channel then: only if the explorer, once it has sessions that were
+        opened after the CLI's end, still shows none of this attempt."""
         if failed: self.until = time.monotonic() + ASK
-        self.over.set()
+        self.over.set(); t = time.time()
         if failed and self.t: self.t.join(LAST_LOOK)
+        if not mute or not self.t or self.t.is_alive(): return False
+        time.sleep(AGAIN); self.none, until = False, time.monotonic() + ASK
+        try: newest = within(ASK, lambda: explorer("?limit=1", until))[0]["openedAt"] / 1000
+        except Exception: return False
+        if newest > t: self.ask(time.monotonic() + ASK)
+        return self.none
 
 GAVE_UP = "the miner gave up this session before it did any work; its escrow stays locked until its refund is claimed"
 NO_REPLY = "paid on the chain, but no reply received"
@@ -344,9 +374,16 @@ class Recheck:
                     try: ended(c, reg, x)
                     except LookupError: pass               # an answer, but not about this channel
                     except Exception: misses += 1
-            except Exception: pass
+            except (Exception, SystemExit): pass           # a ledger or registry that is busy now: the next time, then
             finally: [f.close() for f in (c, reg) if f]
+NO_NODE = "npx isn't installed. The FLOP CLI needs Node.js 22 or newer: https://nodejs.org"
+# What the official CLI says when another miner or line can't help, so the run stops. It can't open the wallet: nothing was signed. The wallet
+# can't pay: an open that fails on the chain for lack of FLOP costs its fee all the same, each time.
+NO_KEY = re.compile(r"invalid Polkadot keystore|keystore password (environment variable )?is |--password-env is required|(ENOENT|EACCES|EISDIR): .*\bopen ")
+NO_FLOP = re.compile(r"FundsUnavailable|Inability to pay|InsufficientBalance|insufficient (asset|fee|free|balance|funds)|balance too low", re.I)
 def run_session(a, o, prompt, max_tokens, gone=None):
+    """-> the state of the attempt and what is known about it. stop: no other line can do better now. skip: this line can't run. mute: the
+    CLI ended without a result or an error of its own, so "failed" is only a guess."""
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
           ["--network", "testnet", "--keystore", a.keystore] + (["--password-env", a.password_env] if a.password_env else []) + \
           ["session", "run", "--miner", o["miner"], "--model", o["model"], "--prompt", prompt, "--max-flop", f"{o['escrow']:g}",
@@ -354,6 +391,9 @@ def run_session(a, o, prompt, max_tokens, gone=None):
            "--endpoint", o["endpoint"], "--json"]
     try:
         rc, stdout, stderr = run_cli(cmd, a.duration + 600, gone); out = stdout + "\n" + stderr
+    except NotStarted as e:
+        own = isinstance(e.__cause__, ValueError) or getattr(e.__cause__, "errno", 0) == errno.E2BIG        # this prompt doesn't fit on a command line
+        return dict(state="noffer", detail=str(e)[:300], **({"skip": True} if own else {"stop": str(e)[:300]}))
     except subprocess.TimeoutExpired:
         return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (stopped): check the wallet's channels")
     j = {}
@@ -373,10 +413,14 @@ def run_session(a, o, prompt, max_tokens, gone=None):
     if gone and gone.is_set(): return dict(state="unknown", channel=ch, detail=GAVE_UP)
     detail = (j.get("message") or j.get("error") or j.get("code") or out.strip()[-300:])
     detail = detail if isinstance(detail, str) else json.dumps(detail)
-    if not ch and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
+    if not ch and j and NO_KEY.match(detail): return dict(state="noffer", detail=detail[:300], stop=f"the CLI can't open the wallet: {detail[:200]}")
+    npm = not ch and not j and rc and re.search(r"(?m)^npm (?:error|ERR!) code (?!ELIFECYCLE)E\w+", stderr)
+    if npm: return dict(state="noffer", detail=stderr.strip()[:300], stop=f"npx can't get the FLOP CLI: {npm.group()}")
+    broke = dict(stop=f"the wallet can't pay for a session: {detail[:200]}") if j and NO_FLOP.search(detail) else {}
+    if not ch and not broke and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
         return dict(state="noffer", detail=detail[:300])
-    if ch: return dict(state="unknown", channel=ch, detail=detail[:300])   # a channel exists: settle or refund is not ours to guess
-    return dict(state="failed", detail=detail[:300])
+    if ch: return dict(state="unknown", channel=ch, detail=detail[:300], **broke)   # a channel exists: settle or refund is not ours to guess
+    return dict(state="failed", detail=detail[:300] or f"the CLI ended without a word (exit code {rc})", mute=not j, **broke)
 
 # ---------- how fast the miners settle (--pick fast, `miners`) ----------
 # From the explorer's public list of channels: of the sessions that a miner got lately, how many were paid within FAST s. It is history, not
@@ -468,13 +512,26 @@ def typical(st, m):
     except Exception: return None
 
 # ---------- commands ----------
+def text_lines(path):
+    """The lines of a text file that the user named, or the end of the command with a sentence. A file from Windows can begin with a mark (BOM)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f: return list(f)
+    except UnicodeDecodeError: sys.exit(f"{path} isn't UTF-8 text: save it as UTF-8")
+    except OSError as e: sys.exit(f"can't read {path} ({e.strerror})")
 def load_jobs(path):
     jobs, ids = [], set()
-    for n, l in enumerate(open(path), 1):
+    for n, l in enumerate(text_lines(path), 1):
         l = l.strip()
         if not l or l.startswith("#"): continue
-        j = json.loads(l)
-        if not j.get("id") or not j.get("prompt"): sys.exit(f"{path}:{n}: every line needs an 'id' and a 'prompt'")
+        try: j = json.loads(l)
+        except ValueError as e: sys.exit(f"{path}:{n}: not a line of JSON ({e})")
+        if not isinstance(j, dict) or j.get("id") in (None, "") or not j.get("prompt"): sys.exit(f"{path}:{n}: every line needs an 'id' and a 'prompt'")
+        if type(j["id"]) not in (str, int) or not isinstance(j["prompt"], str) or not isinstance(j.get("key") or "", str): sys.exit(f"{path}:{n}: 'id', 'prompt' and 'key' must be text")
+        try: ok = int(j.get("max_tokens") or 1) > 0
+        except (TypeError, ValueError, OverflowError): ok = False
+        if not ok: sys.exit(f"{path}:{n}: 'max_tokens' must be a whole number above 0")
+        if re.search("[\0\ud800-\udfff]", j["prompt"]): sys.exit(f"{path}:{n}: the prompt has a character that can't be sent (NUL or half an emoji)")
+        j["id"] = str(j["id"])                             # as the ledger keeps it: 1 and "1" are one line
         if j["id"] in ids: sys.exit(f"{path}:{n}: duplicate id {j['id']}")
         ids.add(j["id"]); jobs.append(j)
     return jobs
@@ -545,13 +602,24 @@ def wait_for_wallet(c, lock, line, limit, keys):
     return True
 
 def excluded(a):
-    out = set()
-    for f in a.exclude or []: out |= {l.split()[0] for l in open(f) if l.strip() and not l.startswith("#")}
-    return out
+    """The addresses never to pay: the first word of each line."""
+    words = [re.split(r"[\s,;]+", l.strip())[0] for f in a.exclude or [] for l in text_lines(f)]
+    return {w for w in words if w and not w.startswith("#")}
+
+def wallet_problem(a):
+    """What the official CLI would refuse at every open, as far as it shows before the first one: a sentence, or None."""
+    if not a.password_env: return "--password-env is missing: the FLOP CLI takes the wallet's password from an environment variable (--password-env FLOP_PW)"
+    if not os.environ.get(a.password_env): return f"{a.password_env} is empty. Put the wallet's password in it: read -rs {a.password_env} && export {a.password_env}"
+    try:
+        with open(a.keystore, encoding="utf-8") as f: json.load(f)
+    except (OSError, ValueError) as e: return f"can't read the wallet {a.keystore} ({getattr(e, 'strerror', None) or 'not a JSON keystore'})"
+    return None if shutil.which("npx") else NO_NODE
 
 def cmd_run(a):
     if a.pick == "fast" and a.no_explorer: sys.exit("--pick fast needs the explorer: leave out --no-explorer")
-    jobs = load_jobs(a.jobs)
+    jobs = load_jobs(a.jobs); exclude = excluded(a)
+    if a.registry and os.path.realpath(a.registry) == os.path.realpath(a.db): sys.exit("--registry and --db must be two files")
+    if not a.dry_run and not a.cli and (why := wallet_problem(a)): sys.exit(why)
     if a.wallet_lock and not os.access(os.path.dirname(os.path.abspath(a.wallet_lock)), os.W_OK):
         sys.exit("--wallet-lock: the folder that would hold the lock doesn't exist or can't be written")
     if a.wallet_stop_file and not a.wallet_lock: sys.exit("--wallet-stop-file needs --wallet-lock")
@@ -561,11 +629,11 @@ def cmd_run(a):
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: sys.exit(f"another floponce run holds {a.db}.lock; wait for it or use another --db")
     c = db(a.db)                                           # after the lock: a refused run doesn't even migrate the schema
-    exclude = excluded(a)
     opened = lambda: c.execute("SELECT count(*) FROM attempts WHERE state NOT IN ('noffer')").fetchone()[0]
     per_miner = lambda m: c.execute("SELECT count(*) FROM attempts WHERE miner=? AND state NOT IN ('noffer')", (m,)).fetchone()[0]
     verdicts = [(j["id"], guard(a, j)) for j in jobs]; bad = [b for b in verdicts if b[1]]
     for lid, why in bad: log(f"skip {lid}: {why}")
+    if not jobs: log(f"{a.jobs}: no lines to run")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
     misses = nmiss = 0
     reg = registry(a.registry) if a.registry else None
@@ -618,7 +686,7 @@ def cmd_run(a):
                 pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
                         if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
                 note(c, pool=len(pool))
-                if len(pool) < a.min_pool:
+                if len(pool) < max(1, a.min_pool):
                     misses += 1
                     if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
                     log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s", in_view=True)
@@ -658,19 +726,24 @@ def cmd_run(a):
                     if claimed: settle_key(reg, j["key"], "failed")
                     raise
                 st["line"], st["own"] = j["id"], aid
-                log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
+                try: log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
+                except OSError:                            # nobody reads the output any more (`| head`): stop before the CLI starts, and hold nothing
+                    c.execute("UPDATE attempts SET state='noffer', detail='stopped before the CLI started' WHERE id=?", (aid,))
+                    if claimed: settle_key(reg, j["key"], "noffer")
+                    st["line"] = None; raise
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], chain=None, typical=typical(st, o["miner"]),
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
                 look = Lookup(a.db, aid, o["miner"], me); lost = False
                 try: r = run_session(a, o, j["prompt"], mt, look.gone); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
-                finally: look.end(lost)
+                finally: none = look.end(lost, lost and r.get("mute"))
                 why = None
                 if r["state"] == "settled":                        # checked before the UPDATE so the verdict is stored with it
                     try: why = reply_check(r.get("reply"), j["prompt"], a.ratio, a.min_chars)
                     except Exception as e: why = f"reply check failed ({type(e).__name__})"
                 with c:                                            # commits, or rolls back if it fails
                     c.execute("BEGIN IMMEDIATE"); seen = c.execute("SELECT channel FROM attempts WHERE id=?", (aid,)).fetchone()[0]      # by the explorer
-                    if lost and seen: r = dict(state="unknown", detail=f"the CLI named no channel, but the explorer shows one: {r.get('detail')}"[:300])
+                    if lost and seen: r = dict(r, state="unknown", detail=f"the CLI named no channel, but the explorer shows one: {r.get('detail')}"[:300])
+                    elif lost and r.get("mute") and not none: r = dict(r, state="unknown", detail=f"the CLI broke off, and the explorer didn't say whether a channel is open: {r.get('detail')}"[:300])
                     c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=?, end_ts=?, completion_tokens=?, "
                               "finish_reason=?, cooperative=?, verified_turns=?, reply_note=?, sure=coalesce(?, sure) WHERE id=?",
                               (r["state"], r.get("channel") or (seen if r["state"] != "noffer" else None), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
@@ -679,25 +752,30 @@ def cmd_run(a):
                 if r["state"] == "unknown" and me and channel_url(ch):      # stored as held first: whatever stops this question, the line can't run again
                     note(c, phase="between", note="asking the explorer whether this session was paid"); tx = paid_by(ch)
                     if tx is not None:
-                        r = dict(state="settled", detail=NO_REPLY); c.execute("UPDATE attempts SET state='settled', settle_tx=?, detail=? WHERE id=? AND state='unknown'", (tx or None, NO_REPLY, aid))
+                        r = dict(r, state="settled", detail=NO_REPLY); c.execute("UPDATE attempts SET state='settled', settle_tx=?, detail=? WHERE id=? AND state='unknown'", (tx or None, NO_REPLY, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
                 st["own"] = None
                 log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}", in_view=r["state"] == "settled")
                 note(c, phase="between", note=f"{r['state']}: {r.get('detail', '')[:120]}")
+                if r.get("stop"): stop(f"{r['stop']}: stopping"); return 1
                 if r["state"] == "settled":
                     if why: log(f"{j['id']}: settled but reply not accepted ({why}); the line stays settled and is not paid again")
                     break
-                if r["state"] == "unknown": break
+                if r["state"] == "unknown" or r.get("skip"): break
                 if r["state"] == "noffer":
                     nmiss += 1
                     if nmiss >= a.max_misses: stop(f"{nmiss} opens refused before a channel (offers gone or fees): stopping"); return
                 time.sleep(a.gap)
             time.sleep(a.gap)
+        fm = fee_multiplier(a.rpc) if a.dry_run and todo else None
+        if fm is not None: log(f"chain fee multiplier now: {fm:.1f}x" + (f". A run waits while it is above {a.max_fee_multiplier:g}x" if fm > a.max_fee_multiplier else
+                                                                        f". The official CLI opens nothing above {CLI_FEE}x" if fm > CLI_FEE and not a.cli else ""))
     except BaseException as e:
         st["stop"] = ("interrupted (Ctrl-C)" if isinstance(e, KeyboardInterrupt) else f"stopped by {type(e).__name__}") + \
                      (f"; {st['line']} is HELD until the chain shows how it ended" if st["line"] else "")
         if isinstance(e, KeyboardInterrupt): raise KeyboardInterrupt(st["stop"] + ("" if st["line"] else "; nothing was in session")) from None
+        if isinstance(e, (OSError, sqlite3.Error)): sys.exit(f"floponce: {e}: {st['stop']}")
         raise
     finally:
         if again: again.over.set()
@@ -724,7 +802,7 @@ def cmd_miners(a):
     print(f"{len(pool)} miner{'s' * (len(pool) != 1)} offer{'s' * (len(pool) == 1)} {a.model}, {sum(r[3] != '-' for r in rows)} with a score; {v.calls} question{'s' * (v.calls != 1)} to {EXPLORER.split('//')[1]} in {took:.1f} s" + (f"; no settlement times ({why})" if why else "") + ".")
 
 def cmd_status(a):
-    c = db(a.db)
+    c = ledger(a)
     for s, n, e in c.execute("SELECT state, count(*), coalesce(sum(escrow),0) FROM attempts GROUP BY state"): print(f"{s:9} {n:4}  {e:g} FLOP escrow")
     n = c.execute("SELECT count(DISTINCT miner) FROM attempts WHERE state != 'noffer'").fetchone()[0]
     print(f"distinct miners {n}")
@@ -751,8 +829,12 @@ def cmd_check(a):
     print(f"{len(rows)} held: {n['paid']} paid, {n['refunded']} refunded, {len(rows) - n['paid'] - n['refunded']} still held.")
 
 def cmd_resolve(a):
-    c = db(a.db); n = c.execute("UPDATE attempts SET state=? WHERE line=? AND state IN ('unknown','opening')",
-                                ("settled" if a.settled else "failed", a.line)).rowcount
+    c = ledger(a); lockf = open(a.db + ".lock", "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB); busy = False
+    except OSError: busy = bool(c.execute("SELECT 1 FROM attempts WHERE line=? AND state='opening'", (a.line,)).fetchone())
+    if busy: sys.exit(f"{a.line} is in session now: wait until it ends")       # its work key must not be free meanwhile
+    n = c.execute("UPDATE attempts SET state=? WHERE line=? AND state IN ('unknown','opening')", ("settled" if a.settled else "failed", a.line)).rowcount
+    if not n and not a.registry: sys.exit(f"{a.line} isn't held in {a.db}: nothing to resolve (see `status`)")
     print(f"{n} attempt(s) of {a.line} marked {'settled' if a.settled else 'failed (line may run again)'}")
     if a.registry:
         r = registry(a.registry)
@@ -768,18 +850,19 @@ def accepted(c, a):
     return out
 
 def cmd_render(a):
-    c = db(a.db); acc = accepted(c, a); jobs = load_jobs(a.jobs) if a.jobs else [{"id": k} for k in acc]
+    c = ledger(a); acc = accepted(c, a); jobs = load_jobs(a.jobs) if a.jobs else [{"id": k} for k in acc]
     md = [f"# {a.title}", "", f"{sum(1 for j in jobs if j['id'] in acc)} of {len(jobs)} lines answered. Each answer was written by a "
           "FLOP testnet miner in one paid session; check sources before relying on it.", ""]
     for j in jobs:
         if j["id"] not in acc: continue
         model, r = acc[j["id"]]
-        md += [f"## {j.get('title') or j['id']}", "", " · ".join(x for x in (j.get("url"), model.split("/")[-1]) if x), "", r, ""]
-    open(a.out, "w").write("\n".join(md)); print(f"wrote {a.out}")
+        md += [f"## {j.get('title') or j['id']}", "", " · ".join(str(x) for x in (j.get("url"), model.split("/")[-1]) if x), "", r, ""]
+    with open(a.out, "w", encoding="utf-8") as f: f.write("\n".join(md))
+    print(f"wrote {a.out}")
 
 def cmd_export(a):
-    c = db(a.db)
-    with open(a.out, "w") as f:
+    c = ledger(a)
+    with open(a.out, "w", encoding="utf-8") as f:
         for lid, st, model, ch, tx, reply in c.execute("SELECT line, state, model, channel, settle_tx, reply FROM attempts ORDER BY ts"):
             f.write(json.dumps(dict(id=lid, state=st, model=model, channel=ch, settle_tx=tx, reply=reply)) + "\n")
     print(f"wrote {a.out}")
@@ -833,6 +916,7 @@ def snapshot(path):
     c = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True)
     try:
         have = {r[1] for r in c.execute("PRAGMA table_info(attempts)")}
+        if not have and c.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone(): raise sqlite3.DatabaseError("it is another program's SQLite file, not a floponce ledger")
         sel = ", ".join(k if k in have else f"NULL AS {k}" for k in ATT_COLS)
         att = [dict(zip(ATT_COLS, r)) for r in c.execute(f"SELECT {sel} FROM attempts ORDER BY id")] if have else []
         rs = None
@@ -850,7 +934,7 @@ LIVE_LABEL = {"LIVE": "LIVE (pid ok)", "LIVE?": "LIVE? (pid ok, start time unkno
 
 # Why a try failed, in a few words: the first that fits. The CLI's own words are long and can name files; they stay in the log.
 CAUSES = ((r"incorrect password|password (environment variable|env var)|password is empty", "wallet password not accepted"),
-          (r"insufficient (asset|fee|free|balance)|balance too low", "wallet balance too low"),
+          (NO_FLOP.pattern, "wallet balance too low"),
           (r"RPC unreachable|WebSocket is not connected", "chain node not reachable"), (r"CLI still running after", "time limit reached"),
           (r"miner acknowledgement timed out|turn \d+ timed out|inference deadline", "miner timed out"), (r"MinerCapacityFullyReserved", "miner had no room"),
           (r"unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|fetch failed", "connection failed"), (r"timed out|timeout", "timed out"))
@@ -883,6 +967,13 @@ def insights(att, rs, listed, alive):
         if n > 0: out.append(f"About {f'{m} min' if m < 120 else f'{int(m / 30 + .5) / 2:g} h'} left for {n}{f' of {len(left)}' if n < len(left) else ''} line{'s' if len(left) > 1 else ''}"
                              f"{' (CAP)' if n < len(left) else ''}, at the pace of the last {len(ended)}.")
     return out
+
+def refunds(att):
+    """The escrow that waits for the wallet's claim, and what came back and wasn't used again: (FLOP, how many) each, or None. To claim is
+    only what the chain shows as given up before any work; another held session may still be paid."""
+    again = {x["line"] for x in att if x["state"] in ("settled", "opening", "unknown")}
+    claim = [x["escrow"] or 0 for x in att if x["state"] == "unknown" and x["detail"] == GAVE_UP]; back = [x["escrow"] or 0 for x in att if x["state"] == "refunded" and x["line"] not in again]
+    return [(sum(e), len(e)) if e else None for e in (claim, back)]
 
 def view(s, mode="watch", keys=None):
     """What the screen says. Every state is a word; the INFO notes say what the numbers are and are not. `keys`: the Keys of the
@@ -942,7 +1033,7 @@ def view(s, mode="watch", keys=None):
                       ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
              squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf,
-             insights=insights(att, rs, listed, alive),
+             insights=insights(att, rs, listed, alive), refunds=refunds(att),
              chain=scrub(rs["chain"]) if alive and phase == "in_session" and rs.get("chain") else None,
              typical=mmss(rs["typical"]) if alive and phase == "in_session" and rs.get("typical") else None,
              pick=None if not rs.get("pick") else ("Fast miners are picked more often, by their public history. It is not a promise.", "grey") if rs["pick"] == "fast" else (scrub(rs["pick"]), "amber"))
@@ -1174,12 +1265,15 @@ def screen(v, width, height=None, art=True, links=False, tall=False):
     if skips:                                              # after the run view() names the held lines: said once, with what is at risk
         facts.remove(skips); more = [((risk or "outcome unknown: ") + "check the wallet's channels", "amber")]; long = skips + [("  ·  ", "dot")] + more
         held = [long] if size(long) + 2 <= W else [skips, more]
+    def refunded(full):
+        ps = [[(f"{x[0]:.1f} FLOP {says} ({x[1]} {what}{'s' * (x[1] > 1)})", st)] for x, says, what, st in zip(v["refunds"], ("to claim", "came back"), ("line", "session"), ("amber", "grey")) if x and (full or st == "amber")]
+        return [[("REFUNDS", "b"), (": ", "grey")] + joined(ps, ("  ·  ", "dot"))] if ps else []
     fixed = [ps for ps, standing in v["info"] if standing]
     if alive and not dry and v["max_fee"]: fixed.insert(-1, [(f"FEE waits while the multiplier is above {v['max_fee']:g}x.", "grey")])
     if v["pick"]: fixed.insert(2, [v["pick"]])
     if alive and not dry: fixed.insert(-1, [("One step: open, serve, settle. No progress shows until the CLI exits.", "grey")])
     def state(has):                                        # (under() adds the row that a wait doesn't need here, so the panels keep their size)
-        return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("notes")) + news + counts * has("counts") + held + facts * has("facts")]
+        return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("notes")) + news + counts * has("counts") + held + refunded(has("notes")) * has("facts") + facts * has("facts")]
 
     def event(x):                                          # what happened, then the figures, or the error code and the CLI's words
         what, sign, rest = re.match(r"(.*?)(?:([,:]) (.*))?$", x, re.S).groups()
@@ -1388,7 +1482,7 @@ def rich_ui():
 
 def live_view(path, plain_only, mode, keys):
     """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
-    ui = None if plain_only else rich_ui(); tall = color_ok() and "utf" in (sys.stdout.encoding or "").lower()
+    utf = "utf" in (sys.stdout.encoding or "").lower(); ui = rich_ui() if utf and not plain_only else None; tall = color_ok() and utf
     def drawn(draw):
         try: s = snapshot(path); keys.seen = s["attempts"]; out = draw(view(s, mode, keys))
         except Exception: _drawn["ok"] = False; raise
@@ -1411,37 +1505,46 @@ def cmd_watch(a):
     except KeyboardInterrupt:
         pass
 
+def number(kind, least, above=False):
+    """A number option: refused at the start if it is not a number, not finite or too small (NaN would switch a limit off)."""
+    def read(t):
+        x = kind(t)
+        if not least <= x <= 10 ** 9 or above and x == least: raise argparse.ArgumentTypeError(f"{t}: it must be {'more than' if above else 'at least'} {least}, and 10^9 at most")
+        return x
+    read.__name__ = "number" if kind is float else "whole number"; return read
+COUNT, ONE, AMOUNT, TIME = number(int, 0), number(int, 1), number(float, 0, above=True), number(float, 0)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default="floponce.db"); sp = ap.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("run"); r.add_argument("jobs")
     r.add_argument("--keystore", required=True, help="your FLOP testnet wallet (Polkadot JSON keystore)")
     r.add_argument("--password-env", help="environment variable holding the keystore password")
-    r.add_argument("--model", default="qwen/qwen3-14b"); r.add_argument("--max-flop", type=float, default=2.0, help="highest offer minimum you will pay")
-    r.add_argument("--max-tokens", type=int, default=1200); r.add_argument("--duration", type=int, default=1200, help="channel lifetime, s")
-    r.add_argument("--cap", type=int, default=20, help="opened sessions in this ledger, ever"); r.add_argument("--tries", type=int, default=3)
-    r.add_argument("--per-miner", type=int, default=3, help="opened sessions per miner in this ledger")
-    r.add_argument("--min-pool", type=int, default=3, help="wait until this many eligible offers exist")
+    r.add_argument("--model", default="qwen/qwen3-14b"); r.add_argument("--max-flop", type=AMOUNT, default=2.0, help="highest offer minimum you will pay")
+    r.add_argument("--max-tokens", type=ONE, default=1200); r.add_argument("--duration", type=ONE, default=1200, help="channel lifetime, s")
+    r.add_argument("--cap", type=COUNT, default=20, help="opened sessions in this ledger, ever"); r.add_argument("--tries", type=COUNT, default=3)
+    r.add_argument("--per-miner", type=COUNT, default=3, help="opened sessions per miner in this ledger")
+    r.add_argument("--min-pool", type=COUNT, default=3, help="wait until this many eligible offers exist")
     r.add_argument("--indexer", action="append"); r.add_argument("--exclude", action="append", help="file of miner addresses never to pay")
     r.add_argument("--pick", choices=("random", "fast"), default="random", help="fast: prefer miners that settled fast lately, by the explorer's public data")
-    r.add_argument("--max-gn", type=int, default=240000); r.add_argument("--ratio", type=float, default=4.0, help="prompt <= ratio x answer")
-    r.add_argument("--min-chars", type=int, default=300); r.add_argument("--gap", type=float, default=5)
-    r.add_argument("--wait", type=int, default=120); r.add_argument("--max-waits", type=int, default=30)
-    r.add_argument("--max-misses", type=int, default=20, help="stop the run after this many refused opens (nothing opened)")
+    r.add_argument("--max-gn", type=ONE, default=240000); r.add_argument("--ratio", type=AMOUNT, default=4.0, help="prompt <= ratio x answer")
+    r.add_argument("--min-chars", type=COUNT, default=300); r.add_argument("--gap", type=TIME, default=5)
+    r.add_argument("--wait", type=COUNT, default=120); r.add_argument("--max-waits", type=COUNT, default=30)
+    r.add_argument("--max-misses", type=COUNT, default=20, help="stop the run after this many refused opens (nothing opened)")
     r.add_argument("--registry", help="shared SQLite work registry: lines with a 'key' are paid once across ledgers and tools")
     r.add_argument("--wallet-lock", metavar="DIR", help="share the wallet with other tools: wait while this folder exists (up to "
                    "--wait x --max-waits s), then hold it during the run")
     r.add_argument("--wallet-stop-file", metavar="FILE", help="with --wallet-lock and --live: while the run waits for the wallet, the key k "
                    "creates this file to ask the other program to finish; that program must watch for it, and remove it when it starts again")
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
-    r.add_argument("--max-fee-multiplier", type=float, default=50, help="wait while the chain fee multiplier is above this (the CLI's own ceiling is 50x)")
+    r.add_argument("--max-fee-multiplier", type=AMOUNT, default=CLI_FEE, help="wait while the chain fee multiplier is above this (the official CLI opens nothing above 50x, whatever you set here)")
     r.add_argument("--no-explorer", action="store_true", help=f"don't ask {EXPLORER.split('//')[1]} for the channel of the session that runs (the live "
                    "view's link to its page; the question names the miner, not your wallet)")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     r.add_argument("--live", action="store_true", help="in a terminal, show the run in the read-only live view; only what it doesn't show is printed")
     r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")
     m = sp.add_parser("miners", help="free: how fast the miners on offer settled lately, from public data")
-    m.add_argument("--model", default="qwen/qwen3-14b"); m.add_argument("--max-flop", type=float, default=2.0, help="highest offer minimum"); m.add_argument("--duration", type=int, default=1200)
+    m.add_argument("--model", default="qwen/qwen3-14b"); m.add_argument("--max-flop", type=AMOUNT, default=2.0, help="highest offer minimum"); m.add_argument("--duration", type=ONE, default=1200)
     m.add_argument("--indexer", action="append"); m.add_argument("--exclude", action="append", help="file of miner addresses to leave out")
     sp.add_parser("status")
     k = sp.add_parser("check", help="free: ask the chain how the held lines ended; paid ones are done, refunded ones may run again")
@@ -1454,16 +1557,18 @@ def main():
     g.add_argument("--settled", action="store_true"); g.add_argument("--retry", action="store_true"); s.add_argument("--registry")
     for name in ("render", "export"):
         x = sp.add_parser(name); x.add_argument("--out", required=True); x.add_argument("--jobs")
-        x.add_argument("--ratio", type=float, default=4.0); x.add_argument("--min-chars", type=int, default=300)
+        x.add_argument("--ratio", type=AMOUNT, default=4.0); x.add_argument("--min-chars", type=COUNT, default=300)
         x.add_argument("--title", default="floponce results")
     argv = sys.argv[1:]                                    # bare `floponce [--db X]`: the view, only in a terminal on an existing ledger
     if not argv or (len(argv) == 2 and argv[0] == "--db") or (len(argv) == 1 and argv[0].startswith("--db=")):
         path = argv[1] if len(argv) == 2 else argv[0][5:] if argv else "floponce.db"
         if sys.stdout.isatty() and os.path.isfile(path): return cmd_watch(argparse.Namespace(db=path, plain=False, once=False))
     a = ap.parse_args()                                    # otherwise: usage on stderr, exit 2, no file created
-    {"run": cmd_run, "miners": cmd_miners, "status": cmd_status, "check": cmd_check, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
+    return {"run": cmd_run, "miners": cmd_miners, "status": cmd_status, "check": cmd_check, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
 
 if __name__ == "__main__":
-    try: main()
+    if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(errors="replace")        # an id that the terminal can't print never stops a run
+    try: sys.exit(main())
     except KeyboardInterrupt as e:                         # a normal way to stop: one line, no traceback
         print(f"floponce: {e or 'interrupted (Ctrl-C)'}", file=sys.stderr); sys.exit(130)
+    except (OSError, sqlite3.Error) as e: sys.exit(f"floponce: {e}")

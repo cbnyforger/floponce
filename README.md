@@ -67,6 +67,9 @@ npx @flop-labs/cli@0.12.1 keys generate --type sr25519 --out my-testnet-wallet.j
 npx @flop-labs/cli@0.12.1 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
 ```
 
+The faucet's first grant is 1 FLOP, and it can refuse when it is busy or empty; then try again later. Check the fees before you
+spend it: [a high fee can use up a small wallet](#fees-and-a-small-wallet).
+
 Already have a testnet wallet? Save its exported keystore as `my-testnet-wallet.json`. Git ignores that file; never
 commit it. [`my-testnet-wallet.example.json`](my-testnet-wallet.example.json) shows its shape, without a real key.
 
@@ -84,8 +87,8 @@ Every `id` must be unique, and must stay the same when you run the file again. I
 python3 start.py
 ```
 
-Pick your own file or an example. You see a dry run and the most it can spend, and nothing is paid until you answer `y`.
-Then the run starts in the live view. To set your own limits, use [the plain commands](docs/REFERENCE.md#startpy-and-the-plain-commands).
+Pick your own file or an example. You see a dry run, the chain's fee multiplier and the most it can spend, and nothing is paid
+until you answer `y`. Then the run starts in the live view. To set your own limits, use [the plain commands](docs/REFERENCE.md#startpy-and-the-plain-commands).
 
 **4. Read the results**
 
@@ -93,6 +96,17 @@ Then the run starts in the live view. To set your own limits, use [the plain com
 python3 floponce.py status
 python3 floponce.py render --jobs jobs.jsonl --out results.md
 ```
+
+### Fees and a small wallet
+
+Every open costs a chain fee on top of the escrow, and the testnet multiplies that fee when it is busy. **The official CLI opens
+nothing while the multiplier is above 50x.** By default floponce then waits, up to an hour, and stops without spending. Start it
+again when the multiplier is lower; `python3 start.py --dry-run` shows it, free.
+
+In mid-December 2026 the multiplier was above 50x most of the time
+([#3749](https://github.com/flop-labs/network/issues/3749)). Just under 50x, an open cost more than 0.5 FLOP in fees, also when it
+failed because the wallet held too little ([#3753](https://github.com/flop-labs/network/issues/3753)). So 1 FLOP may not be enough
+for a first session. If the CLI says that the wallet can't pay, floponce stops the whole run instead of trying the next miner.
 
 ## Before you spend
 
@@ -110,8 +124,8 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
   | The whole escrow came back | **refunded**: tried again when a run next reaches that line |
   | Nothing final yet | still **held** |
 
-  A refund doesn't come by itself: [your wallet has to claim it](docs/REFERENCE.md#what-a-run-does). If you know better
-  than the chain check, decide yourself:
+  If nobody was paid, the escrow doesn't come back by itself: [your wallet has to claim it](docs/REFERENCE.md#held-lines). If you
+  know better than the chain check, decide yourself:
 
   ```
   python3 floponce.py resolve issue-3744 --settled   # it was paid: the line is done
@@ -146,7 +160,7 @@ floponce moved on after three minutes, and that line is HELD until the chain sho
 
 When the chain shows how a held line ended, that line moves on by itself:
 
-<p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in a later run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
+<p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in a later run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk, and REFUNDS: 0.9 FLOP to claim, 0.9 FLOP came back. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
 
 `paid` is done, `refunded` is tried again when a run next reaches that line, and `HELD` still waits ([what each one means](#before-you-spend)). This
 picture has made-up data too.
@@ -195,7 +209,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | Option | Default | What it does |
 |---|---|---|
 | `--keystore FILE` | required | Your testnet wallet. |
-| `--password-env NAME` | none | The environment variable that holds the wallet's password. |
+| `--password-env NAME` | none | The environment variable that holds the wallet's password. The official CLI needs it for a paid run. |
 | `--model NAME` | `qwen/qwen3-14b` | The model to buy. |
 | `--max-flop FLOP` | `2` | The most escrow for one session: offers that ask for more are left out. |
 | `--max-tokens N` | `1200` | The longest answer, for lines that don't set their own `max_tokens`. |
@@ -218,7 +232,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | `--wallet-lock DIR` | none | Waits while this folder exists, then holds it, so that two tools don't use one wallet at once. |
 | `--wallet-stop-file FILE` | none | During that wait in the live view, the key `k` creates this file to ask the other tool to finish. |
 | `--rpc URL` | `https://testnet.flop.network` | The chain node that tells the fee multiplier. |
-| `--max-fee-multiplier N` | `50` | Waits while the chain's fee multiplier is above this. |
+| `--max-fee-multiplier N` | `50` | Waits while the chain's fee multiplier is above this. The official CLI opens nothing above 50x, whatever you set here. |
 | `--no-explorer` | off | Doesn't ask the block explorer for a session's channel, so the view has no link to it. Not with `--pick fast`. |
 | `--cli COMMAND` | none | The command to use instead of `npx @flop-labs/cli`. |
 | `--dry-run` | off | Shows which miner each line would go to, and spends nothing. |

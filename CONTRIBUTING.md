@@ -3,7 +3,7 @@
 Thanks for helping. A few rules keep this tool safe to run with real testnet FLOP:
 
 - **Never weaken "paid once".** An attempt is written to the ledger before the CLI starts. A line with a settled,
-  opening or unknown attempt must not be opened again without an explicit `resolve`. Every change to the run loop
+  opening or unknown attempt must not be opened again without an explicit `resolve` or a final refund on the chain. Every change to the run loop
   needs a test in `tests/` that proves it.
 - **Use the official CLI only.** Sessions go through `@flop-labs/cli session run --via offer`. No patched SDKs, no
   forced opens, no raw transactions.
@@ -42,8 +42,15 @@ right away (no exploit details needed beyond the steps) and stop using the affec
 Run the tests before a pull request:
 
 ```
-python3 -m unittest discover tests
+python3 -m unittest discover tests                    # everything, about 8 minutes
+python3 -m unittest discover tests -p test_e2e.py     # only the end-to-end tests, about 2 minutes
 ```
+
+- They need no wallet, no network and no packages, and pay nothing. With Rich installed they also test its view.
+- `tests/test_e2e.py` types whole commands, also those of the README and the guides, into a copy of the project with a fake FLOP
+  network: indexers, chain node, explorer and a CLI that counts every payment itself. Its scenarios break one of these at a time,
+  or stop the run at every stage, and then check that no line was paid twice. A new option or a new way to fail belongs there.
+- Run them in the foreground: in a shell's background job (`&`) Ctrl-C is switched off, and the tests of it fail.
 
 ## Roadmap
 

@@ -1203,6 +1203,18 @@ class V(unittest.TestCase):
         v = self.ledger(("l1", "settled", 4), ("l2", "settled", 4, self.f.NO_REPLY), ("l3", "refunded", 3, self.f.REFUNDED), ("l4", "unknown", 3, self.f.GAVE_UP), line="l6", max_fee=50); s = "\n".join(self.text(v)); by = {r["line"]: r for r in v["rows"]}
         self.assertEqual([by[f"l{i}"]["state"] for i in range(1, 5)], ["settled", "paid", "refunded", "HELD"]); self.assertEqual((by["l3"]["try_"], by["l4"]["try_"]), ("0/3", "1/3")); self.assertIn(" escrow is back; a new run tries again ", s)
         self.assertEqual([c for c, _ in v["counts"]][:2], ["1 settled", "1 paid"]); self.assertIn("1 refunded", dict(v["counts"])); self.assertRegex(s, r"l3  refunded +the escrow came back"); self.assertEqual((self.f.mark("paid"), self.f.mark("refunded")), (("■", "cyan"), ("□", "tile")))
+    def test_status_lists_the_refunds(self):
+        """What the wallet can still claim, and what came back, until the line opens a new session. Nothing is said when there is nothing."""
+        of = lambda xs, w=112, h=None, **k: [l for l in self.sections(self.text(self.ledger(*xs, line="l6", max_fee=50, **k), w, h)).get("STATUS", []) if "REFUNDS" in l]; G, R = self.f.GAVE_UP, self.f.REFUNDED
+        gone, back, held = ("l1", "unknown", 3, G), ("l2", "refunded", 3, R), ("l3", "unknown", 30, "CLI still running"); one = float(self.ledger(gone)["rows"][0]["max"]); n = lambda k: f"{k * one:.1f} FLOP"
+        self.assertEqual(of([gone, back, held]), [f"• REFUNDS: {n(1)} to claim (1 line)  ·  {n(1)} came back (1 session)"])
+        self.assertEqual(of([gone, ("l4", *gone[1:])]), [f"• REFUNDS: {n(2)} to claim (2 lines)"]); self.assertEqual(of([back, back, ("l2", "failed", 1, "boom")]), [f"• REFUNDS: {n(2)} came back (2 sessions)"])
+        for st in ("settled", "opening", "unknown"): self.assertEqual(of([back, ("l2", st, 4)]), [], st)                   # it is in use again
+        self.assertEqual(of([held, ("l4", "settled", 4), ("l5", "failed", 1, "refunded")]), [])            # a line that is only held may still be paid
+        for k in (dict(), dict(phase="stopped", stop_reason="end of the job file", live="DONE")):           # a short terminal gives up what came back, then the rest; HELD stays
+            seen = [of([gone, back], 112, h, **k) for h in range(60, 15, -1)]; sizes = [len(x[0]) if x else 0 for x in seen]; self.assertEqual(sizes, sorted(sizes, reverse=True)); self.assertEqual(len(set(sizes)), 3)
+            for h in range(16, 61): t = self.text(self.ledger(gone, back, line="l6", max_fee=50, **k), 112, h); self.assertLessEqual(len(t), h); self.assertIn("HELD: ", "\n".join(t))
+            for w in range(40, 133): self.assertTrue(all(len(l) <= w for l in self.text(self.ledger(gone, back, line="l6", max_fee=50, **k), w)))
     def test_status_is_one_line_if_it_fits(self):
         ended = lambda w, **k: self.sections(self.text(self.f.view(self.snap([], dict(dict(phase="stopped", stop_reason="interrupted (Ctrl-C)", cap=2, tries=3, updated_ts=190, lines='[{"id": "a"}]'), **k))), w))["STATUS"]; t = self.f.clock(190)
         self.assertEqual(ended(112), [f"● DONE: interrupted (Ctrl-C) {t}  ·  0 of 1 lines finished  ·  1 queued"]); self.assertEqual(ended(60), [f"● DONE: interrupted (Ctrl-C) ({t})", "• 0 of 1 runnable lines finished  ·  1 queued"])

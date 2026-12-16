@@ -116,6 +116,11 @@ def nothing(x):
     if x.paid: out.append(f"Paid: {len(x.paid)}. To ask again, copy the file and give its lines new ids{' and keys' if x.keyed else ''}.")
     return "\n".join(out)
 
+def node_version():
+    """The major version of Node.js, or None if it doesn't say."""
+    try: return int(subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=10).stdout.strip().lstrip("v").split(".")[0])
+    except (OSError, ValueError, subprocess.SubprocessError): return None
+
 def ask(prompt, read_line=input):
     try: return read_line(prompt)
     except (KeyboardInterrupt, EOFError): print("\nStopped. No session was opened."); sys.exit(130)
@@ -162,7 +167,10 @@ def main():
     if not terminal:
         print("start.py asks before it spends, so it needs a terminal. The same run without questions (set FLOP_PW first):", file=sys.stderr)
         print(shown(*floponce_args(x), *(["--dry-run"] if a.dry_run else []))); return 2
-    if not a.dry_run and not shutil.which("npx"): sys.exit("npx isn't installed. The FLOP CLI needs Node.js 22 or newer: https://nodejs.org")
+    if not a.dry_run:
+        if not shutil.which("npx"): sys.exit(floponce.NO_NODE)
+        node = node_version()
+        if node and node < 22: print(f"Node.js {node} is installed, but the FLOP CLI needs 22 or newer: https://nodejs.org")
     print(f"\nDry run of {x.name}: reads live offers, spends nothing.")
     if not os.path.isfile(MY_MINERS): print(f"Do you run miners? Then first list them in {rel(MY_MINERS)}, so you never pay yourself (see examples/README.md).")
     print(flush=True)
