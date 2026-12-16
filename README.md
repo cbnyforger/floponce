@@ -101,7 +101,8 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
   cap, also one that failed, is held or was refunded. A refused one doesn't.
 - **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
 - **A held line waits for the chain.** If a session opened but didn't report a settle, its line is **held**, so it can't
-  be paid twice. Every run asks the chain how it ended, and so does `python3 floponce.py check`, which is free:
+  be paid twice. The next run asks the chain how it ended (not with
+  `--no-explorer` or in a dry run), and so does `python3 floponce.py check`, which is free:
 
   | The chain shows | The line becomes |
   |---|---|

@@ -124,7 +124,6 @@ def claim(r, key, line):
 def settle_key(r, key, state):
     if state == "settled": r.execute("UPDATE work SET state='settled', ts=? WHERE key=?", (now(), key))
     elif state == "unknown": r.execute("UPDATE work SET state='unknown', ts=? WHERE key=?", (now(), key))
-    elif state == "refunded": r.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state='unknown'", (key,))
     else: r.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state='opening'", (key,))   # nothing paid: free it
 
 # ---------- offers ----------
@@ -307,16 +306,25 @@ def held(c, line=None):
         "SELECT id, line, state, channel, sure, key, escrow FROM attempts WHERE state IN ('unknown','opening') AND (? IS NULL OR line=?) ORDER BY id", (line, line))]
 def ended(c, reg, x):
     """Ask the chain how the session of a held attempt ended, and move its line on if that is final: paid is done, refunded may run
-    again. -> what fate() says, or None if the channel isn't surely this attempt's: then only `resolve` can say. An error: no answer.
-    The registry comes first, so a crash in between can leave a line held, but never free to be paid twice."""
+    again. -> what fate() says, None if the channel isn't surely this attempt's (then only `resolve` can say), or "key" if its work key
+    isn't in this registry: moving the line alone could leave the key free to be paid twice. An error: no answer, nothing changed."""
     if not x["sure"] or not channel_url(x["channel"]): return None
-    state, tx = fate(x["channel"]); new = {"paid": "settled", "refunded": "refunded"}.get(state)
-    if new and reg is not None and x["key"]:
-        if x["state"] == "opening": settle_key(reg, x["key"], "unknown")      # the run died before it could say so
-        settle_key(reg, x["key"], new)
-    if new: c.execute("UPDATE attempts SET state=?, settle_tx=?, detail=?, chain_ts=? WHERE id=? AND state=?", (new, tx or None, NO_REPLY if state == "paid" else REFUNDED, now(), x["id"], x["state"]))
-    elif state == "gave up": c.execute("UPDATE attempts SET detail=? WHERE id=? AND state='unknown'", (GAVE_UP, x["id"]))
-    return state
+    key = x["key"]
+    if key and (reg is None or not reg.execute("SELECT 1 FROM work WHERE key=? AND tool='floponce'", (key,)).fetchone()): return "key"
+    state, tx = fate(x["channel"])
+    if state == "gave up": c.execute("UPDATE attempts SET detail=? WHERE id=? AND state='unknown'", (GAVE_UP, x["id"]))
+    if state not in ("paid", "refunded"): return state
+    c.execute("BEGIN IMMEDIATE")                           # the ledger and the registry change together, or neither does
+    try:
+        new, detail = ("settled", NO_REPLY) if state == "paid" else ("refunded", REFUNDED)      # paid stands, even if `resolve --retry` came first
+        n = c.execute("UPDATE attempts SET state=?, settle_tx=?, detail=?, chain_ts=? WHERE id=? AND (state=? OR ?='settled' AND state!='settled')",
+                      (new, tx or None, detail, now(), x["id"], x["state"], new)).rowcount
+        if n and key and new == "settled": reg.execute("INSERT INTO work(key, tool, line, ts, state) VALUES(?,'floponce',?,?,'settled') ON CONFLICT(key) DO UPDATE SET state='settled', ts=excluded.ts", (key, x["line"], now()))
+        elif n and key: reg.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state IN ('opening','unknown')", (key,))
+        c.execute("COMMIT")
+    except BaseException:
+        c.execute("ROLLBACK"); raise
+    return state if n else "open"
 class Recheck:
     """Asks every RECHECK s, while a run goes on, how the held sessions of its ledger ended. It leaves alone the attempt that the run is
     still busy with (st["own"]). A question without an answer changes nothing, and after three of them it waits for the next time."""
@@ -329,6 +337,7 @@ class Recheck:
             c = reg = None; misses = 0
             try:
                 c = sqlite3.connect(self.a.db, isolation_level=None, timeout=5); reg = registry(self.a.registry) if self.a.registry else None
+                if reg: reg.execute("PRAGMA busy_timeout=2000")      # ended() holds the ledger meanwhile, and the run needs that
                 for x in held(c):
                     if self.over.is_set() or misses == 3: break
                     if x["state"] == "opening" or x["id"] == self.st["own"]: continue
@@ -732,14 +741,12 @@ def cmd_check(a):
     c = db(a.db); rows = held(c); reg = registry(a.registry) if a.registry else None; n = collections.Counter()
     if not rows: print("No held lines."); return
     for x in rows:
-        if reg is None and x["key"]: how = "key"
-        else:
-            try: how = ended(c, reg, x)
-            except Exception: how = "no answer"
+        try: how = ended(c, reg, x)
+        except Exception: how = "no answer"
         n[how] += 1; esc = f"{x['escrow'] or 0:g} FLOP"
         print(f"{x['line']}: " + {"paid": f"PAID, but no reply was received. The line is done.", "refunded": f"REFUNDED: {esc} came back. The next run tries the line again.",
               "gave up": f"still HELD. The miner gave up; claim the {esc} back, then check again.", "open": "still HELD. Nothing final on the chain yet.",
-              "no answer": "still HELD. The explorer gave no answer; try again.", "key": "still HELD. It has a work key: pass the --registry of its run.",
+              "no answer": "still HELD. The explorer gave no answer; try again.", "key": "still HELD. Its work key isn't in this registry: pass the --registry of its run.",
               None: f"still HELD. It's not certain which channel was its own; look yourself, then `resolve {x['line']} --settled|--retry`."}[how])
     print(f"{len(rows)} held: {n['paid']} paid, {n['refunded']} refunded, {len(rows) - n['paid'] - n['refunded']} still held.")
 

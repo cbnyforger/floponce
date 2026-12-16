@@ -730,6 +730,20 @@ class E(unittest.TestCase):
             self.hold(); self.ex.fates = ["back"]; self.run_("ok", *extra, wait=0); self.assertEqual(([s for s, _ in self.rows()], self.ex.events), (["unknown"], []), extra)
     def test_a_refund_is_never_taken_for_a_payment(self):
         self.ex.fates = ["back"]; self.run_("errchannel", wait=0); self.assertEqual((self.rows(), self.rows(self.reg, "state")), ([("unknown", self.CH)], [("unknown",)])); self.assertIn("FLOP came back", self.checked("--registry", self.reg)); self.assertEqual((self.rows(), self.rows(self.reg, "state")), ([("refunded", self.CH)], []))
+    def test_resolve_while_the_chain_is_asked(self):
+        """`resolve` comes between the question and its answer. What the chain shows as paid is never free again; what is refunded stays as resolved."""
+        f = load_tool(); f.EXPLORER = self.url
+        for how, fates, state, keys in (("--retry", "paid", "settled", [("settled",)]), ("--settled", "back", "settled", [("settled",)]), ("--retry", "back", "failed", [])):
+            self.hold(); self.ex.fates = [fates]; c, reg = f.db(self.db), f.registry(self.reg); (x,) = f.held(c); real = f.fate
+            def late(ch): got = real(ch); self.tool("resolve", "l0", how, "--registry", self.reg); return got
+            with unittest.mock.patch.object(f, "fate", late): f.ended(c, reg, x)
+            self.assertEqual((self.rows()[0][0], self.rows(self.reg, "state")), (state, keys), (how, fates)); c.close(); reg.close()
+    def test_the_ledger_and_the_registry_change_together(self):
+        f = load_tool(); f.EXPLORER = self.url
+        for fates in ("paid", "back"):
+            self.hold(); self.ex.fates = [fates]; c = f.db(self.db); reg = f.registry(self.reg); (x,) = f.held(c); other = sqlite3.connect(self.reg, isolation_level=None); other.execute("BEGIN IMMEDIATE"); reg.execute("PRAGMA busy_timeout=50")
+            with self.assertRaises(sqlite3.OperationalError): f.ended(c, reg, x)
+            other.execute("ROLLBACK"); self.assertEqual((self.rows()[0][0], self.rows(self.reg, "state")), ("unknown", [("unknown",)]), fates); f.ended(c, reg, x); self.assertNotEqual(self.rows()[0][0], "unknown"); [y.close() for y in (c, reg, other)]
     def test_a_refund_counts_toward_the_cap_and_is_tried_once_per_run(self):
         self.hold(); self.ex.fates = ["back"]; _, out, _ = self.run_("ok", "--cap", "1", wait=0); self.assertIn("cap of 1 opened sessions reached", out); self.assertEqual(([s for s, _ in self.rows()], len(self.calls())), (["refunded"], 1))
         self.hold(); self.ex.fates = ["back", "open"]; self.run_("errchannel", wait=0); self.assertEqual(([s for s, _ in self.rows()], len(self.calls())), (["refunded", "unknown"], 2))
@@ -756,6 +770,7 @@ class E(unittest.TestCase):
         for fates, says, state in ((["paid"], "l0: PAID, but no reply was received", "settled"), (["back"], "FLOP came back. The next run tries the line again.", "refunded"), (["drop"], "still HELD. The miner gave up; claim the", "unknown"), (["open"], "still HELD. Nothing final", "unknown"), (["down"], "still HELD. The explorer gave no answer", "unknown")):
             self.hold(); self.ex.fates = fates; out = self.checked("--registry", self.reg); self.assertIn(says, out); self.assertEqual((self.rows()[0][0], self.rows(self.reg, "state")), (state, {"refunded": []}.get(state, [(state,)])), fates); self.assertEqual(len(self.calls()), 1)
         self.hold(); self.ex.fates = ["paid"]; self.assertIn("pass the --registry of its run", self.checked()); self.assertEqual(self.rows()[0][0], "unknown")
+        other = os.path.join(self.d, "other.db"); self.assertIn("pass the --registry of its run", self.checked("--registry", other)); self.assertEqual((self.rows()[0][0], self.rows(other, "state"), self.ex.events), ("unknown", [], []))      # the wrong file
         self.checked("--registry", self.reg); self.assertEqual(self.checked(), "No held lines.\n")
         self.setUp(); self.ex.kind = "one"; p = self.start("ok", wait=3); time.sleep(1.5); self.ex.fates = ["back"]; err = subprocess.run([sys.executable, TOOL, "--db", self.db, "check"], capture_output=True, text=True); self.assertEqual(err.returncode, 1); self.assertIn("a run is using", err.stderr); p.communicate(timeout=20)
         gone = os.path.join(self.d, "no.db"); self.assertEqual(subprocess.run([sys.executable, TOOL, "--db", gone, "check"], capture_output=True).returncode, 1); self.assertFalse(os.path.exists(gone))
