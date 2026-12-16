@@ -174,7 +174,7 @@ floponce moved on after three minutes, and that line is HELD until the chain sho
 
 When the chain shows how a held line ended, that line moves on by itself:
 
-<p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in a later run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk, and REFUNDS: 0.9 FLOP to claim, 0.9 FLOP came back. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
+<p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in another run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk, and REFUNDS: 0.9 FLOP to claim, 0.9 FLOP came back. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
 
 `paid` is done, `refunded` is tried again when a run next reaches that line, and `HELD` still waits ([what each one means](#before-you-spend)). This
 picture has made-up data too.

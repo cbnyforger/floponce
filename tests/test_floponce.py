@@ -287,7 +287,7 @@ class T(unittest.TestCase):
         self.mixed_ledger(); before = self.ledger_bytes()
         p = self.tool("watch", "--db", self.db); out = p.stdout
         self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY: SPENDS NOTHING"), 1)
-        for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX adds the offer minimums. It is not the bill.", "4/20 opened", "CAP counts failed and held lines. A refusal does not.",
+        for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX adds the offer minimums of all runs. It is not the bill.", "4/20 opened in all", "CAP counts all runs, failed and held lines too. A refusal does not.",
                       "RECENT MINERS  one session at a time, not parallel lanes", "LOG  from the ledger", "reply accepted", "3 settled, 1 held",
                       "HELD: l9: a new run asks the chain how these lines ended", "skipped", "5MinerHe"):
             self.assertIn(label, out)
@@ -416,6 +416,16 @@ class T(unittest.TestCase):
         lock = os.path.join(self.d, "w.lock"); self.one_line(); self.run_tool("ok"); os.mkdir(lock)
         self.assertIn("l0: done", self.run_tool("ok", "--wallet-lock", lock).stdout); self.assertEqual(self.status_row()["stop_reason"], "end of the job file")
         p = self.run_tool("ok", "--wallet-lock", os.path.join(self.d, "none", "w.lock")); self.assertIn("--wallet-lock: the folder", p.stderr)
+
+    def test_a_run_that_waits_shows_no_old_status_and_still_opens_the_lines(self):
+        lock = os.path.join(self.d, "w.lock"); self.run_tool("fail", "--tries", "1"); self.assertEqual(self.states(), [(f"l{i}", "failed") for i in range(3)])
+        c = sqlite3.connect(self.db); c.execute("UPDATE attempts SET ts=ts-3600, end_ts=end_ts-3600"); c.commit(); rows = lambda: c.execute("SELECT * FROM attempts").fetchall(); before = rows(); os.mkdir(lock)
+        for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
+            t = []; drawn = lambda: self.waiting() and (t.append(time.time()) or t[-1] - t[0] > 1.5)         # the view redraws once a second
+            rc, out = self.live_run("ok", "--tries", "2", "--wallet-lock", lock, *extra, keys=b"\x03", when=drawn); self.assertEqual(rc, 130)
+            self.assertRegex(out, r"l0\s+\S\s+waiting\s+1/2"); self.assertRegex(out, r"l1\s+\S\s+queued\s+1/2"); self.assertIn("0 of 3 lines finished", out); self.assertIn("earlier try failed: boom", out)
+            self.assertIn("DONE: interrupted (Ctrl-C)", out); self.assertNotRegex(out, r"\S\s+failed\s+1/2|\d failed|[1-3] of 3 lines"); self.assertEqual(rows(), before)                 # also once it is stopped
+        os.rmdir(lock); self.run_tool("ok", "--tries", "2"); self.assertEqual(self.states()[3:], [(f"l{i}", "settled") for i in range(3)]); c.close()
 
     # ---------- the keys of the live view: k asks for the wallet, c clears the LOG ----------
     def term(self, *extra, mode="ok", **io_):
@@ -706,15 +716,17 @@ class E(unittest.TestCase):
     def test_a_reply_at_the_last_moment_still_counts(self):
         Path(self.d, "cli").write_text(FAKE.replace('elif mode == "sleep": import time; time.sleep(60)', 'elif mode == "sleep":\n    import signal\n    def last(*a): print(json.dumps({"reply": "A summary. " * 200, "channel": "0xabc", "settle_tx": "0xdef"}), flush=True); os._exit(0)\n    signal.signal(signal.SIGTERM, last); time.sleep(60)'))
         self.ex.kind, self.ex.fates = "one", ["drop"]; self.run_("sleep"); self.assertEqual(self.rows(what="state, channel, settle_tx, detail"), [("settled", "0xabc", "0xdef", "settled")])
+    PAID = r" paid, but no reply received|earlier run: paid, no reply received"      # the second, if a later run has begun since (in the same second it can't be told)
     def test_a_session_paid_on_the_chain_is_never_held_or_paid_again(self):
         ch = "0x" + "9" * 64; paid = [("settled", ch, "0xpaid", None, "paid on the chain, but no reply received")]; what = "state, channel, settle_tx, reply, detail"
         for fates, n in ((["paid"], 1), (["open", "paid"], 2), (["down", "paid"], 2), (["paid_", "work+paid"], 2)):
             self.setUp(); self.ex.fates = fates; rc, out, _ = self.run_("errchannel", wait=0); self.assertEqual((rc, self.rows(what=what), self.rows(self.reg, "state"), len(self.ex.events)), (0, paid, [("settled",)], n), fates)
-            self.run_("ok"); self.assertEqual(len(self.calls()), 1); self.assertNotIn("HELD", self.tool("status")); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertIn("paid   no reply received", re.sub(" {3,}", "   ", self.tool("watch", "--once")))
+            seen = self.tool("watch", "--once"); self.assertIn("paid, but no reply received", seen); self.assertIn("paid   no reply received", re.sub(" {3,}", "   ", seen))
+            self.run_("ok"); self.assertEqual(len(self.calls()), 1); self.assertNotIn("HELD", self.tool("status")); self.assertRegex(self.tool("watch", "--once"), self.PAID)
         for fates, n in ((["open"], 2), (["paid_"], 2), (["down"], 2), (["garbage"], 2), (["drop"], 1), (["stranger"], 2)):
             self.setUp(); self.ex.fates = fates; self.run_("errchannel", wait=0); self.assertEqual((self.rows(), self.rows(self.reg, "state"), len(self.ex.events)), ([("unknown", ch)], [("unknown",)], n), fates)
             self.run_("ok"); self.assertEqual(len(self.calls()), 1)
-            if fates == ["open"]: self.tool("resolve", "l0", "--settled", "--registry", self.reg); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertNotIn("reply accepted", self.tool("watch", "--once"))      # by hand: the same
+            if fates == ["open"]: self.tool("resolve", "l0", "--settled", "--registry", self.reg); self.assertRegex(self.tool("watch", "--once"), self.PAID); self.assertNotIn("reply accepted", self.tool("watch", "--once"))      # by hand: the same
         self.setUp(); self.ex.fates = ["paid"]; self.run_("errchannel", "--no-explorer", wait=0); self.assertEqual((self.rows(), self.ex.events), ([("unknown", ch)], []))
     CH = "0x" + "9" * 64
     def hold(self, mode="errchannel", *extra, **k):
@@ -1539,6 +1551,61 @@ class V(unittest.TestCase):
                         if w >= 112 and (h or 99) >= 40: self.assertIn(count, out, at)
         self.assertRegex("\n".join(self.text(live)), r"line-8 +□ queued +0/3 ")
         self.assertRegex("\n".join(self.text(done)), r"not run +□ queued +0/3 ")                            # a line's own id is never reworded
+    def later_run(self, *more, keys=None, mode="live", **st):
+        """view() of a run that began over the ledger of an earlier one, which failed, paid, failed and failed. `more`: other attempts; `st` changes run_status, or `live`."""
+        late = "CLI still running after 1800 s (stopped): check the wallet's channels"; old = [
+            dict(line="summary", state="failed", miner="5DemoAbc", detail=late, ts=1000, end_ts=2800), dict(line="rewrite", state="noffer", miner="5FakeDef", detail="no live signed offer", ts=2810, end_ts=2820),
+            dict(line="rewrite", detail="cooperative settlement outcome unknown", miner="5TestGhi", ts=2830, end_ts=3116, completion_tokens=None), dict(line="translation", state="failed", miner="5MockJkl", detail=late, ts=3120, end_ts=4920),
+            dict(line="questions", state="failed", miner="5FakeMno", detail="direct session failed", ts=4930, end_ts=6715)]
+        rs = dict(dict(phase="waiting_wallet", note=f"{self.f.WALLET_BUSY} (1:08)", pid=os.getpid(), started_ts=50000, updated_ts=50068, line="summary", cap=7, tries=2, max_fee=50, duration=1200, model="m",
+                       lines=json.dumps([{"id": x} for x in ("summary", "rewrite", "translation", "questions")])), **st)
+        live = rs.pop("live", "LIVE"); return self.f.view(dict(self.snap(old + list(more), rs, live=live), now=50068), mode, keys)
+    def brief(self, v): return {r["line"]: (r["state"], r["try_"], r["note"]) for r in v["rows"]}
+    def test_a_new_run_does_not_show_what_an_earlier_one_did_as_its_own(self):
+        v = self.later_run(); wait = ("1/2", "earlier try failed: time limit reached")
+        self.assertEqual(self.brief(v), {"summary": ("waiting", *wait), "rewrite": ("paid", "1/2", "earlier run: paid, no reply received"), "translation": ("not run", *wait), "questions": ("not run", "1/2", "earlier try failed: direct session failed")})
+        self.assertEqual([(r["miner"], r["max"], r["took"], r["tokens"], r["link"]) for r in v["rows"] if r["line"] != "rewrite"], [("–", "–", "–", "–", None)] * 3)      # nothing of the old session
+        self.assertEqual((v["progress"], v["counts"]), ("1 of 4 runnable lines finished", [("1 paid", "paid"), ("3 not run", "not run")])); self.assertEqual((v["miners"], v["log"], v["insights"]), ([], [], []))
+        for w in (112, 132):
+            s = self.text(v, w); sec = self.sections(s); self.assertIn("1 of 4 lines finished  ·  1 paid, 3 queued", sec["STATUS"][0]); self.assertEqual((sec["RECENT MINERS"], sec["LOG"]), (["nothing in this run yet"],) * 2); self.assertNotRegex("\n".join(s), "failures|refused| failed, ")
+        for h in range(16, 60): self.assertLessEqual(len(self.text(v, 112, h)), h)
+        self.assertTrue("\n".join(self.f.plain(v, 113)).isascii())
+    def test_a_line_that_the_run_still_opens_is_queued_whatever_came_before(self):
+        said = lambda *xs, **st: self.brief(self.later_run(*(dict(dict(line="new", ts=7000 + i, end_ts=7001 + i), **x) for i, x in enumerate(xs)), **dict(dict(tries=3, lines='[{"id": "summary"}, {"id": "new"}]'), **st)))["new"]
+        fail, late, back, gone = dict(state="failed", detail="boom"), dict(state="failed", detail="turn 2 timed out"), dict(state="refunded", detail=self.f.REFUNDED), dict(state="noffer", detail="no live signed offer")
+        for xs, want in (((fail,), ("1/3", "earlier try failed: boom")), ((fail, late), ("2/3", "2 earlier tries failed, last: miner timed out")), ((late, gone, back), ("1/3", "earlier try failed: miner timed out")), ((dict(state="failed", detail=None),), ("1/3", "earlier try failed")),
+                         ((back,), ("0/3", "earlier session refunded")), ((gone,), ("0/3", "earlier open refused (not a try)")), ((gone, gone), ("0/3", "2 earlier opens refused (not a try)")), ((), ("0/3", ""))):
+            for st in (dict(), dict(phase="starting", line=None), dict(phase="in_session"), dict(phase="stopped", live="DONE"), dict(live="STALE")): self.assertEqual(said(*xs, **st), ("not run", *want), (xs, st))      # also once the run is over: it never came to this line
+            for phase, state in (("reading_offers", "next"), ("waiting_fee", "waiting"), ("between", "next")): self.assertEqual(said(*xs, line="new", phase=phase), (state, *want), (xs, phase))
+            self.assertEqual(said(*xs, line="new", phase="stopped", live="DONE"), ("not run", *want), xs)               # stopped in the wait before it
+        self.assertEqual(said(fail, fail, fail), ("failed", "3/3", "earlier run: gave up: boom")); self.assertEqual([said(fail, tries=n)[:2] for n in (1, 0)], [("failed", "1/1"), ("failed", "1")])           # no try left: not opened again
+        self.assertEqual(said(fail, fail, fail, line="new", phase="between")[0], "failed")                              # nor when the run passes it
+        for state, detail in (("unknown", "killed"), ("opening", None)): self.assertEqual(said(dict(state=state, detail=detail))[0], "HELD")                               # the run before crashed: held until the chain knows
+        self.assertEqual(said(dict(reply_note=None)), ("settled", "1/3", "earlier run: reply accepted")); self.assertEqual(said(fail, lines='[{"id": "new", "guard": "too big"}]'), ("skipped", "–", "too big"))
+    def test_what_this_run_did_is_shown_as_before(self):
+        now_ = lambda **x: dict(dict(line="summary", miner="5MinerNow", ts=50010, end_ts=50050), **x); fail = now_(state="failed", detail="turn 1 timed out"); back = dict(line="l0", state="refunded", detail=self.f.REFUNDED, ts=900, end_ts=950, chain_ts=50040)
+        v = self.later_run(fail, line="translation"); b = self.brief(v); self.assertEqual((b["summary"], b["translation"][0]), (("failed", "2/2", "gave up: turn 1 timed out"), "waiting"))
+        self.assertEqual(v["miners"], [("5MinerNo", "1 failed")]); self.assertEqual([(l, x.split(",")[0]) for _, l, x in v["log"]], [("summary", "failed: turn 1 timed out"), ("summary", "opened on 5MinerNo")]); self.assertEqual(v["progress"], "2 of 4 runnable lines finished")
+        v = self.later_run(now_(), line="translation"); self.assertEqual(self.brief(v)["summary"], ("settled", "2/2", "reply accepted; 1 earlier try failed"))
+        v = self.later_run(now_(state="noffer", detail="no live signed offer"), phase="stopped", live="DONE"); self.assertEqual(self.brief(v)["summary"], ("refused", "1/2", "1 open refused before a channel (not a try); a new run tries again"))      # not last night's failure
+        v = self.later_run(back, line="questions", lines='[{"id": "l0"}, {"id": "questions"}]'); self.assertEqual(self.brief(v)["l0"], ("refunded", "0/2", "earlier run: escrow is back; a new run tries again")); self.assertEqual([(l, x) for _, l, x in v["log"]], [("l0", "refunded, the escrow came back")])      # the run had passed it; the chain said so during this run
+        twice = [now_(state="failed", detail="turn 1 timed out", line=x) for x in ("summary", "translation")]; self.assertEqual([[x for x in self.later_run(*xs)["insights"] if "failures" in x] for xs in ((fail,), twice)], [[], ["2 of 2 failures: miner timed out."]])
+    def test_a_run_that_ended_shows_its_own_results(self):
+        v = self.later_run(phase="stopped", live="DONE", stop_reason="interrupted (Ctrl-C)"); s = self.sections(self.text(v, 132))                 # nothing opened: no old results in the last picture either
+        self.assertIn("1 of 4 lines finished  ·  1 paid, 3 queued", s["STATUS"][0]); self.assertEqual((s["RECENT MINERS"], s["LOG"], v["insights"]), (["nothing in this run"], ["nothing in this run"], []))
+        v = self.later_run(phase="between", dry_run=1, line="questions", note="dry run: would open on 5MinerAb, escrow 0.9"); self.assertEqual([r["state"] for r in sorted(v["rows"], key=lambda r: r["i"])], ["not run", "paid", "not run", "next"])      # a dry run opens nothing, so the lines stay queued
+    def test_lines_of_another_job_file_are_not_counted_in_this_run(self):
+        v = self.later_run(dict(line="other", ts=900), dict(line="lost", state="failed", detail="boom", ts=910), dict(line="stuck", state="unknown", detail="killed", ts=920)); b = self.brief(v)
+        self.assertEqual((b["other"], b["lost"], b["stuck"][0]), (("settled", "1/2", "earlier run: reply accepted"), ("failed", "1/2", "earlier run: boom"), "HELD")); self.assertEqual((v["progress"], v["counts"]), ("2 of 5 runnable lines finished", [("1 paid", "paid"), ("1 held", "held"), ("3 not run", "not run")]))      # what is held may still cost something
+    def test_figures_of_the_whole_ledger_say_so(self):
+        v = self.later_run(); notes = [ps[0][0] for ps, standing in v["info"] if standing]; self.assertEqual(v["metrics"][:2], [("SETTLED MAX", "1.0 FLOP", "", False), ("CAP", "4/7", "opened in all", False)])
+        self.assertEqual(notes[:2], ["SETTLED MAX adds the offer minimums of all runs. It is not the bill.", "CAP counts all runs, failed and held lines too. A refusal does not."])
+        v = self.state("offers"); self.assertEqual(v["metrics"][1][2], "opened"); paid = lambda at: [dict(line=f"p{i}", ts=at + i, end_ts=at + i + 240) for i in range(2)]
+        for at, start, want in ((7000, 1, ""), (7000, 50000, ", earlier runs too"), (50001, 50000, ", earlier runs too")):         # a longer history is a better guess, but it is named
+            self.assertEqual([x for x in self.later_run(*paid(at), dict(line="p2", ts=at, end_ts=at + 240), *([dict(line="p3", ts=8000, end_ts=8240)] if at > start > 1 else []), started_ts=start)["insights"] if "Settled" in x], [f"Settled in 4 min typical, 4 min slowest ({4 if at > start > 1 else 3} sessions{want})."])
+    def test_between_sessions_needs_a_session_in_this_run(self):
+        for st, want in ((dict(phase="reading_offers", note="reading signed offers"), "STARTING"), (dict(phase="between", note="done", line="rewrite"), "BETWEEN SESSIONS")): self.assertEqual(self.f.doing(self.later_run(**st)), want)
+        self.assertEqual(self.f.doing(self.later_run(dict(line="summary", ts=50010, end_ts=50050), phase="reading_offers", note="reading signed offers", line="translation")), "BETWEEN SESSIONS")
     def test_clock_icon(self):
         import unicodedata
         with unittest.mock.patch.dict(os.environ):
@@ -1585,7 +1652,7 @@ class V(unittest.TestCase):
     def test_rich_renderer(self):
         from rich.console import Console
         sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
-        st = dict(phase="in_session", pid=os.getpid(), started_ts=int(time.time()), line="a", miner="5MinerAb", escrow=1.0, cap=20, tries=3,
+        st = dict(phase="in_session", pid=os.getpid(), started_ts=1, line="a", miner="5MinerAb", escrow=1.0, cap=20, tries=3,
                   duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": "a", "guard": None}, {"id": "[bold]b", "guard": None}]))
         v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), "watch")
         c = Console(file=io.StringIO(), width=113, color_system=None); c.print(floponce_ui.render(self.f.screen(v, 112))); out = c.file.getvalue()

@@ -974,16 +974,24 @@ def span(s):
 def unanswered(x):
     """Paid by the word of the chain or of `resolve`, not of the CLI: there is no reply."""
     return x["state"] == "settled" and (x["detail"] == NO_REPLY or x["end_ts"] is not None and x["detail"] != "settled")
+def earlier(x, rs):
+    """Opened by an earlier run on this ledger, not by the one in run_status."""
+    return (x["ts"] or 0) < (rs.get("started_ts") or 0)
+def history(xs):
+    """What earlier runs did with a line that is still to be opened, in a few words."""
+    many = lambda n, one, more: f"earlier {one}" if n == 1 else f"{n} earlier {more}"; bad = [x for x in xs if x["state"] not in NO_TRY]
+    if not bad: return "earlier session refunded" if any(x["state"] == "refunded" for x in xs) else many(len(xs), "open", "opens") + " refused (not a try)"
+    why = cause(bad[-1]["detail"]) or scrub(bad[-1]["detail"]); return many(len(bad), "try failed", "tries failed, last") + (f": {why}" if why else "")
 def insights(att, rs, listed, alive):
     """What the ledger says about the failures, the speed and the time left, a sentence each; none that too few sessions would carry."""
     out = []; tries, phase, cur = rs.get("tries"), rs.get("phase"), rs.get("line") if alive else None; by = {}
     for x in att: by.setdefault(x["line"], []).append(x)
     took = lambda x: x["end_ts"] - x["ts"] if x["end_ts"] and x["ts"] and x["end_ts"] >= x["ts"] else None      # None: an older ledger, or interrupted
-    whys = [cause(x["detail"]) for x in reversed(att) if x["state"] == "failed"]
+    whys = [cause(x["detail"]) for x in reversed(att) if x["state"] == "failed" and not earlier(x, rs)]
     for why, n in collections.Counter(w for w in whys if w).most_common(1):
         if n >= 2: out.append(f"{n} of {len(whys)} failures: {why}.")
-    paid = [took(x) for x in att if x["state"] == "settled" and x["detail"] == "settled" and took(x) is not None]      # not those that `resolve` settled
-    if len(paid) >= 3: out.append(f"Settled in {span(statistics.median(paid))} typical, {span(max(paid))} slowest ({len(paid)} sessions).")
+    good = [x for x in att if x["state"] == "settled" and x["detail"] == "settled" and took(x) is not None]; paid = [took(x) for x in good]      # not those that `resolve` settled
+    if len(paid) >= 3: out.append(f"Settled in {span(statistics.median(paid))} typical, {span(max(paid))} slowest ({len(paid)} sessions{', earlier runs too' if any(earlier(x, rs) for x in good) else ''}).")
     def over(lid):                                         # this run doesn't open the line again
         st = [x["state"] for x in by.get(lid, []) if x["state"] not in NO_TRY]
         if lid == cur and phase == "in_session" and "opening" in st: return False
@@ -1014,10 +1022,12 @@ def view(s, mode="watch", keys=None):
     except ValueError: listed = []
     guards = {x["id"]: x.get("guard") for x in listed}
     order = [x["id"] for x in listed] + [l for l in by if l not in guards]
-    cur = rs.get("line") if alive else None; phase = rs.get("phase")
-    out = []
+    cur = rs.get("line") if alive else None; phase = rs.get("phase"); dry = bool(rs.get("dry_run"))
+    at = next((i for i, x in enumerate(listed) if x["id"] == rs.get("line")), -1)      # how far the run has come
+    out, counted = [], []                                  # every line, and those that STATUS counts for this run
     for i, lid in enumerate(order):
-        xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]; used = sum(x["state"] not in NO_TRY for x in xs)
+        xs = by.get(lid, []); st = {x["state"] for x in xs}; used = sum(x["state"] not in NO_TRY for x in xs); spent = tries is not None and used >= tries
+        own = [x for x in xs if not earlier(x, rs)]; real = [x for x in own or xs if x["state"] != "noffer"]; was = lambda x: "earlier run: " if earlier(x, rs) else ""
         r = dict(line=scrub(lid), state="not run", try_=f"{used}/{tries}" if tries else str(used),
                  miner="–", max="–", took="–", tokens="–", note="", ts=xs[-1]["ts"] if xs else 0, i=i, link=None)
         def use(x, took_to=None):
@@ -1027,10 +1037,10 @@ def view(s, mode="watch", keys=None):
                      tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "–", link=channel_url(x.get("channel")))
         if "settled" in st:
             x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
-            if unanswered(x): r.update(state="paid", note="paid, but no reply received")
+            if unanswered(x): r.update(state="paid", note="paid, no reply received" if was(x) else "paid, but no reply received")
             elif x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
             else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted"
-            if used > 1: r["note"] += f"; {used - 1} earlier tr{'y' if used == 2 else 'ies'} failed"
+            r["note"] = was(x) + r["note"] + (f"; {used - 1} earlier tr{'y' if used == 2 else 'ies'} failed" if used > 1 else "")
         elif lid == cur and phase == "in_session" and "opening" in st:
             use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="in session", note="not settled yet")
         elif "opening" in st or "unknown" in st:
@@ -1040,28 +1050,30 @@ def view(s, mode="watch", keys=None):
         elif guards.get(lid):
             r.update(state="skipped", try_="–", note=scrub(guards[lid]))
         else:
-            if real and real[-1]["state"] == "refunded": use(real[-1]); r.update(state="refunded", note="escrow is back; a new run tries again")
-            elif real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and used >= tries else "") + scrub(real[-1]["detail"]))
-            elif xs: use(xs[-1]); r.update(state="refused", miner="–", max="–", took="–", link=None,
-                                           note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
-            if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
+            if xs and not own and not spent and i < len(listed) and (i >= at or dry): r["note"] = history(xs)      # still to be opened, by this run or, if it's over, by the next
+            elif real and real[-1]["state"] == "refunded": use(real[-1]); r.update(state="refunded", note=was(real[-1]) + "escrow is back; a new run tries again")
+            elif real: use(real[-1]); r.update(state="failed", note=was(real[-1]) + ("gave up: " if spent else "") + scrub(real[-1]["detail"]))
+            elif xs: use(xs[-1]); n = len(own or xs); r.update(state="refused", miner="–", max="–", took="–", link=None,
+                                           note=f"{was(xs[-1])}{n} open{'s' if n > 1 else ''} refused before a channel (not a try); a new run tries again")
+            if lid == cur and not spent and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
                 r["state"] = "waiting" if phase.startswith("waiting") else "next"; r["link"] = None     # the link is the failed try's
         out.append(r)
+        if i < len(listed) or own or r["state"] == "HELD": counted.append(r)      # not what became of another job file's lines
     rank = {"in session": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "not run": 5}
     shown = sorted(out, key=lambda r: (rank.get(r["state"], 3), -r["ts"] if rank.get(r["state"], 3) == 3 else r["i"]))
-    kinds = [{"next": "not run", "waiting": "not run", "HELD": "held"}.get(r["state"], r["state"]) for r in out]
+    kinds = [{"next": "not run", "waiting": "not run", "HELD": "held"}.get(r["state"], r["state"]) for r in counted]
     words = [k for k in ("settled", "paid", "held", "in session", "failed", "refunded", "refused", "skipped", "not run") if k in kinds]
-    held = [r["line"] for r in out if r["state"] == "HELD"]; dry = bool(rs.get("dry_run")); fee, mf = rs.get("fee"), rs.get("max_fee")
+    held = [r["line"] for r in out if r["state"] == "HELD"]; fee, mf = rs.get("fee"), rs.get("max_fee")
     opened = sum(1 for x in att if x["state"] != "noffer"); fin = sum(k in ("settled", "paid", "held", "failed") for k in kinds)
-    runnable = len(out) - kinds.count("skipped")
+    runnable = len(counted) - kinds.count("skipped"); new = [x for x in att if not earlier(x, rs)]; all_runs = any(x["state"] != "noffer" and earlier(x, rs) for x in att)
     v = dict(db=scrub(s["db"]), model=scrub((rs.get("model") or (att[-1]["model"] if att else None) or "–").split("/")[-1]), clock=clock(t_now),
              badge=("DRY RUN: SPENDS NOTHING", "badge") if dry else ("PAID RUN", "warn") if mode == "live" else ("READ-ONLY: SPENDS NOTHING", "badge"),
              metrics=[("SETTLED MAX", f"{sum(x['escrow'] or 0 for x in att if x['state'] == 'settled'):.1f} FLOP", "", False),
-                      ("CAP", f"{opened}/{rs['cap']}" if rs.get("cap") is not None else str(opened), "opened", False),
+                      ("CAP", f"{opened}/{rs['cap']}" if rs.get("cap") is not None else str(opened), "opened in all" if all_runs else "opened", False),
                       ("POOL", str(rs["pool"]) if rs.get("pool") is not None else "–", "eligible", False),
                       ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
-             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf,
+             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], begun=bool(new or att and phase == "between"), log=[], max_fee=mf,
              insights=insights(att, rs, listed, alive), refunds=refunds(att),
              chain=scrub(rs["chain"]) if alive and phase == "in_session" and rs.get("chain") else None,
              typical=mmss(rs["typical"]) if alive and phase == "in_session" and rs.get("typical") else None,
@@ -1076,7 +1088,8 @@ def view(s, mode="watch", keys=None):
     else: now_ = ("no run status in this ledger (an older floponce, or no run yet): attempts only", "grey")
     last = max([rs.get("updated_ts") or 0] + [x["end_ts"] or x["ts"] or 0 for x in att])
     # (pieces, is it a standing note that a short terminal may drop?)
-    v["info"] = [([("SETTLED MAX adds the offer minimums. It is not the bill.", "grey")], True), ([("CAP counts failed and held lines. A refusal does not.", "grey")], True)]
+    v["info"] = [([(f"SETTLED MAX adds the offer minimums{' of all runs' if all_runs else ''}. It is not the bill.", "grey")], True),
+                 ([(f"CAP counts {'all runs, failed and held lines too' if all_runs else 'failed and held lines'}. A refusal does not.", "grey")], True)]
     if last: v["info"].append(([(f"last event {clock(last)}" + (f"  ·  {LIVE_LABEL[live]}" if alive else ""), "grey")], False))
     v["info"].append(([now_], False))
     if dry: v["info"].append(([("dry run: nothing is opened or paid", "grey")], False))
@@ -1084,7 +1097,7 @@ def view(s, mode="watch", keys=None):
         v["info"].append(([("HELD", "AMBER"), (f": {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run asks the chain how these lines ended", "amber")], False))
     elif alive and not dry: v["info"].append(([("Stopping a session leaves that line ", "grey"), ("HELD", "AMBER"), (" until the chain shows how it ended.", "grey")], True))
     word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused", "refunded": "refunded"}; per = {}
-    for x in reversed(att[-40:]):
+    for x in reversed(new[-40:]):
         m = scrub(x["miner"] or "–")[:8]; w = "paid" if unanswered(x) else word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
         per.setdefault(m, {}); per[m][w] = per[m].get(w, 0) + 1
     v["miners"] = [(m, " ".join(f"{k} {w}" for w, k in d.items())) for m, d in list(per.items())[:6]]
@@ -1097,7 +1110,7 @@ def view(s, mode="watch", keys=None):
                               (f", finish {scrub(x['finish_reason'])}" if x["finish_reason"] else ""),
                    "failed": f"failed: {d}", "unknown": "held, the miner gave up before any work" if x["detail"] == GAVE_UP else f"unknown: {d}", "noffer": f"refused before a channel: {d}", "refunded": "refunded, the escrow came back"}.get(x["state"], scrub(x["state"]))
             ev.append((x.get("chain_ts") or x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
-    ev.sort(reverse=True)
+    ev = sorted((e for e in ev if e[0] >= (rs.get("started_ts") or 0)), reverse=True)      # this run's, and what the chain said during it: an older time would look like today's
     v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # what the run does now is in INFO
     v["log_cleared"] = clock(cleared) if cleared else None                   # when c hid the entries up to then, on this screen only
     v["key"] = ("q", "quit") if mode == "watch" else ("ctrl-c", "stop the run") if mode == "live" and alive else None
@@ -1165,7 +1178,7 @@ def doing(v):
     text, st = next(ps[0] for ps, standing in v["info"] if not standing and not ps[0][0].startswith("last event "))
     if any(r["state"] == "in session" for r in v["rows"]): return "IN SESSION"
     return {"b": "DONE", "AMBER": "STALE", "amber": "WAITING", "grey": "NO RUN STATUS"}.get(st) or \
-           ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["miners"] else "BETWEEN SESSIONS")
+           ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["begun"] else "BETWEEN SESSIONS")
 
 # The name two rows high, in half blocks: plain characters that every terminal draws. Every second piece is an o.
 LOGO = (("█▀▀ █   ", "█▀█", " █▀█ ", "█▀█", " █▄ █ █▀▀ █▀▀"),
@@ -1315,7 +1328,7 @@ def screen(v, width, height=None, art=True, links=False, tall=False):
     log_ = [columns([[(c, "grey")], [(l, "b")], [(what, "")]] + [quoted(ps, dw)], [8, lw, ew, dw], W, 2) for (c, l, _), (what, ps) in zip(v["log"], happened)]
     tally = [(m, re.findall(r"(\d+) (\D+?)(?= \d|$)", d)) for m, d in v["miners"]]
     if v.get("log_cleared"): log_.append([(v["log_cleared"] + "  log cleared on this screen; the ledger keeps every entry", "grey")])
-    log_ = log_ or [none]
+    quiet = none if title == "NO RUN STATUS" else [(f"nothing in this run{' yet' * alive}", "grey")]; log_ = log_ or [quiet]
     def tallied(m, d):                                     # fixed columns: 2 for a count, 12 for a state; a pair that doesn't fit is left out
         o = [(f"{m:<8}", "")]
         for i, (k, w) in enumerate(d):
@@ -1323,7 +1336,7 @@ def screen(v, width, height=None, art=True, links=False, tall=False):
             if i and size(o + ps) > W: break
             o += ps
         return o
-    each = [tallied(m, d) for m, d in tally] or [none]
+    each = [tallied(m, d) for m, d in tally] or [quiet]
     one = [joined([[(m + " ", "")] + joined([[(k + " ", ""), (w, STATE.get(w, "").lower())] for k, w in d], (" ", "")) for m, d in tally], ("   ", ""))] if len(tally) > 1 else each
     def footer(log_shown):
         ks = [(*v["key"], True)] + [k for k in v.get("keys", []) if k[0] != "c" or log_shown]

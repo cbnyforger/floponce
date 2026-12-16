@@ -214,6 +214,10 @@ python3 floponce.py                            # bare, in a terminal, with an ex
 Every state has the same layout, and the panels keep their place from session to session: the run's figures, the lines of the
 job, `STATUS` (what is true now), `RECENT MINERS`, `LOG`, and `INFO` (what the ledger tells, and what the figures mean).
 
+A ledger can hold several runs. The view shows the latest one, also after it has ended: `RECENT MINERS`, `LOG` and the count of
+failures have only what happened since that run started. What comes from an earlier run says so. The
+ledger keeps every session: `status` prints the totals, and `export` writes them all to a file.
+
 What the labels mean:
 
 - **`PAID RUN`**: this screen belongs to a `run --live` that pays for its sessions. `watch` shows **`READ-ONLY: SPENDS
@@ -221,16 +225,18 @@ What the labels mean:
 - **Keys**: the last row lists what you can press. `c` clears the LOG on this screen; newer entries appear as usual, and the
   ledger keeps every entry. `k` asks the program that holds the wallet to finish; it is listed only during that wait and only
   with `--wallet-stop-file`. `watch` has `c` and `q`. Without a terminal to type in, or in the background, there are no keys.
-- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up: the minimums of their offers. It is not the bill:
-  a session can cost less. The chain has the real figures.
-- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed, held and refunded lines count.
+- **`SETTLED MAX`**: the escrow caps of the ledger's settled sessions, added up: the minimums of their offers. It is not the
+  bill: a session can cost less. The chain has the real figures.
+- **`CAP n/N opened`**: what `--cap` counts: every open in this ledger except a refused one, so failed, held and refunded lines
+  count. It says `opened in all` if earlier runs opened some of them.
 - **`paid` and `refunded`** (next to `settled`, `HELD` and the others): what [the chain showed](#held-lines) about a held line. `paid`
   is done without a reply; `refunded` is tried again when a run next reaches it.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check. `INFO` names the multiplier above
   which the run waits (`--max-fee-multiplier`).
 - **`MODEL` and `DB`**: the model the run buys, and the file name of its ledger.
 - **The table** has the lines in the order of the job file: what is finished, the line in session, then what is `queued`.
-  When they don't all fit, it keeps the current line in sight and says how many are hidden above and below it.
+  When they don't all fit, it keeps the current line in sight and says how many are hidden above and below it. A line that an
+  earlier run paid or gave up is not opened again: it keeps its state, and its note begins with `earlier run:`.
 - **The expanded row**: the line in session has a second row, with the time the session was `OPENED`, its `ESCROW CAP`,
   `LIMIT`, `EXPLORER` and `TIME USED`. While the run waits for the wallet, for offers or for a lower fee, that row says what
   it waits for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
@@ -245,10 +251,13 @@ What the labels mean:
   when the miner is unknown. `ESCROW CAP` makes room for it; the same number is in the row above, as `MAX FLOP`.
 - **`TIME USED`**: the same as tiles: `■` is the time used so far, `□` the time left (without Rich: `#` and `.`). It is not
   progress: the CLI reports nothing while a session runs (open, serve and settle are one step).
-- **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
+- **`queued`**: a line that this run has not come to yet. If an earlier run tried it without success, the note says how that
+  ended, as in `earlier try failed: time limit reached`, and `TRY` counts it. After a run stops, its queued lines wait for the
+  next `run`.
 - **`STATUS`** begins with **`LIVE`**, **`STALE`** or **`DONE`**: the run's process is alive (its pid and start time match the
   ledger), gone without a stop record (a crash or a kill), or stopped, with the reason. Then, on the same row if it fits, how
-  many lines ended in each state. Under it are the time of the last event and what the run does now.
+  many lines ended in each state. Lines of another job file in the same ledger count only if they are held. Under it are the
+  time of the last event and what the run does now.
 - **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up. The run [asks the chain](#held-lines)
   about them; what that can't settle is yours to look up and `resolve`. If a stopped or STALE run left held lines, STATUS names
   them, and a new run asks again. Ctrl-C during a session leaves that line held, and the view says so.
@@ -256,13 +265,16 @@ What the labels mean:
   escrow of held lines whose miner gave up before any work: [your wallet has to claim it](#held-lines). What came back is the
   escrow of refunded sessions whose line hasn't opened a new one yet. Chain fees don't come back.
 - **`INFO`** begins with up to three sentences from the ledger. Each appears once there is enough to go by:
-  - `3 of 4 failures: miner timed out.` The most common cause of the failed tries, once it came up twice. Held lines and refused
-    opens are not failures. A cause that floponce doesn't know is not named; the CLI's own words are in `LOG`.
+  - `3 of 4 failures: miner timed out.` The most common cause of this run's failed tries, once it came up twice. Held lines and
+    refused opens are not failures. A cause that floponce doesn't know is not named; the CLI's own words are in `LOG`.
   - `Settled in 4 min typical, 11 min slowest (6 sessions).` The median and the longest time, from three settled sessions on.
+    With sessions from before this run it says `(6 sessions, earlier runs too)`.
   - `About 40 min left for 8 lines, at the pace of the last 6.` While a paid run goes on, from three finished lines on: the time
-    that the last finished lines took (ten at most), failed tries included, without the waits for the wallet, the fee or offers.
+    that the last finished lines took (ten at most, also those of earlier runs), failed tries included, without the waits for the
+    wallet, the fee or offers.
     `for 2 of 8 lines (CAP)`: `--cap` ends the run before the others.
-- **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
+- **`RECENT MINERS`**: the miners of this run's sessions. floponce runs one session at a time; these are not parallel lanes.
+- **`LOG`**: the last entries of this run, also what the chain said meanwhile about a session that an earlier run left held.
 - The full layout needs about 110 columns, and about 60 rows for a job of 8 lines. A narrower terminal leaves out the TOKENS
   and TOOK columns and part of the expanded row. A shorter one leaves out, in this order, part of the spacing, `INFO` (first
   what the figures mean), `RECENT MINERS`, `LOG`, and parts of `STATUS`. In 24 rows a run still has its figures, the table
