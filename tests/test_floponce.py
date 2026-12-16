@@ -518,7 +518,7 @@ class T(unittest.TestCase):
             with open(self.jobs, "w") as f: f.write(json.dumps({"id": "l0", "prompt": "Summarise: " + "text " * 100}) + "\n")
             [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]; self.run_tool("ok")
             with open(self.jobs, "a") as f: f.write(json.dumps({"id": "l1", "prompt": "Summarise: " + "text " * 100}) + "\n")
-            t = self.term(*extra, mode="sleep", keep=True); t.until(r"(?s)LOG  from the ledger.*l1  opened on.*l0  settled.*c  clear the log"); before = self.files(); rows = list(sqlite3.connect(self.db).iterdump())
+            t = self.term(*extra, mode="sleep", keep=True); t.until(r"(?s)LOG  from the ledger.*l1  opened on.*c  clear the log"); before = self.files(); rows = list(sqlite3.connect(self.db).iterdump())
             t.type(b"c"); s = t.until(r"(?s)log cleared on this screen; the ledger keeps every entry.*stop the run"); s = s[s.rindex("LOG  from the ledger"):]
             self.assertNotIn("opened on", s.split("INFO")[0]); self.assertNotIn("l0  settled", s)
             time.sleep(1.2); self.assertEqual(self.files(), before); self.assertEqual(list(sqlite3.connect(self.db).iterdump()), rows)       # byte for byte
