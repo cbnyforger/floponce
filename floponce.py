@@ -27,6 +27,7 @@ UA = "floponce/0.1 (+https://github.com/cbnyforger/floponce)"
 DEFAULT_RPC = "https://testnet.flop.network"
 EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
 LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
+CHECK, GRACE, AGAIN = 30, 60, 15                           # s between two looks at that channel; from a miner's giving up to the second look; before asking again if it was paid
 ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
 FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
@@ -143,11 +144,23 @@ def offers(indexers, model, max_flop, duration):
     return uniq
 
 # ---------- one session ----------
-def run_cli(cmd, limit):
+def run_cli(cmd, limit, gone=None):
     """Run the CLI in a process group of its own and leave nothing of it behind. npx starts the real CLI as its own child, so
-    stopping npx alone would leave a program that can still sign with the wallet."""
+    stopping npx alone would leave a program that can still sign with the wallet. Once the event `gone` is set, the CLI is stopped
+    before its time limit; what it printed until then is returned, since it may have settled at the last moment."""
+    end = time.monotonic() + limit
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, start_new_session=True) as p:
-        try: out, err = p.communicate(timeout=limit)
+        try:
+            while True:
+                left = max(0, end - time.monotonic())
+                try: out, err = p.communicate(timeout=min(1, left) if gone else left); break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= end: raise
+                if gone and gone.is_set():
+                    stop_group(p)
+                    try: out, err = p.communicate(timeout=5)
+                    except subprocess.TimeoutExpired: out = err = ""
+                    break
         except BaseException: stop_group(p); raise         # the time limit, Ctrl-C, a closed terminal, kill
     return p.returncode, out or "", err or ""
 
@@ -185,22 +198,44 @@ def within(limit, f):
     if not box: raise TimeoutError
     if box[0][1]: raise box[0][1]
     return box[0][0]
-def channels(miner, until, offset=0):
-    """A hundred channels of a miner, newest first, from the explorer. The request names only the miner."""
-    q = f"limit=100&miner={urllib.parse.quote(miner, safe='')}" + (f"&offset={offset}" if offset else "")
-    req = urllib.request.Request(f"{EXPLORER}/api/compute-channels?{q}", headers={"User-Agent": UA.split()[0]})
+def explorer(path, until):
+    """The list under "data" in the explorer's answer about channels."""
+    req = urllib.request.Request(f"{EXPLORER}/api/compute-channels{path}", headers={"User-Agent": UA.split()[0]})
     with urllib.request.urlopen(req, timeout=max(.1, until - time.monotonic())) as r:
         body = b""
         while piece := r.read1(65536):
             body += piece
             if time.monotonic() > until or len(body) > 4_000_000: raise TimeoutError
-    return [x for x in json.loads(body)["data"] if x.get("miner") == miner and isinstance(x.get("openedAt"), (int, float))]
+    return json.loads(body)["data"]
+def channels(miner, until, offset=0):
+    """A hundred channels of a miner, newest first. The request names only the miner."""
+    rows = explorer(f"?limit=100&miner={urllib.parse.quote(miner, safe='')}" + (f"&offset={offset}" if offset else ""), until)
+    return [x for x in rows if x.get("miner") == miner and isinstance(x.get("openedAt"), (int, float))]
+def fate(channel):
+    """What became of a channel, by its events on the chain -> ("open" | "gave up" | "paid", the transaction that paid it). An error if the
+    explorer doesn't know. Only what is final counts as paid or given up, and evidence of work, final or not, means that the miner is at it."""
+    until = time.monotonic() + ASK; rows = within(ASK, lambda: explorer(f"/{channel}/events?limit=50", until))
+    rows = [(x["event"].split(".")[-1], x.get("observationHead") == "finalized", x) for x in rows if x["data"].get("channelId") == channel]
+    final = {e: x for e, done, x in rows if done}; seen = {e for e, *_ in rows}
+    if "ChannelOpened" not in seen: raise LookupError(channel)
+    if "Settled" in final: return "paid", str(final["Settled"].get("extrinsicHash") or "")
+    return "gave up" if "CapacityReservationDropped" in final and not seen & {"SessionEvidenceRegistered", "Settled"} else "open", None
+def paid_by(channel):
+    """The transaction that paid a session whose CLI ended without saying so ("" if it has no hash), or None: not paid, or no answer."""
+    for wait in (0, AGAIN):                                # the CLI can be done before the explorer has the last block
+        time.sleep(wait)
+        try:
+            state, tx = fate(channel)
+            if state != "open": return tx
+        except Exception: pass
+    return None
 class Lookup:
-    """Learns the channel of one attempt while its session runs, in a thread, and saves the id with the attempt. Without an address
-    (`me`) it does nothing. No answer, or a wrong one, is the same as no lookup."""
+    """Learns the channel of one attempt while its session runs, in a thread, and saves the id with the attempt. Then it looks every
+    CHECK s what became of that channel, and sets `gone` if the miner gave the session up. Without an address (`me`) it does nothing.
+    No answer, or a wrong one, is the same as no lookup."""
     def __init__(self, path, aid, miner, me):
         self.path, self.aid, self.miner, self.me, self.since = path, aid, miner, me, now()
-        self.over, self.until, self.t = threading.Event(), None, None
+        self.over, self.until, self.t, self.gone, self.channel = threading.Event(), None, None, threading.Event(), None
         if not me: return
         try: t = threading.Thread(target=self.run, daemon=True); t.start(); self.t = t
         except Exception: pass                             # the session goes on without it
@@ -209,7 +244,18 @@ class Lookup:
         for at in (*LOOK_AT, None):
             over = self.over.wait(None if at is None else max(0, t0 + at - time.monotonic()))
             if over and not self.until: return
-            if self.ask(self.until if over else time.monotonic() + ASK) or over: return
+            found = self.ask(self.until if over else time.monotonic() + ASK)
+            if over: return
+            if found: return self.watch() if self.channel else None
+    def watch(self):
+        """Two answers that the miner gave up, GRACE s apart and with no other answer between them, set `gone`. A failed question
+        changes nothing, and the next one waits longer."""
+        pause, first = CHECK, False
+        while not self.over.wait(pause):
+            try: state, _ = fate(self.channel)
+            except Exception: pause = min(2 * pause, 120); continue
+            if state == "gave up" and first: self.gone.set(); return
+            first = state == "gave up"; pause = GRACE if first else CHECK
     def ask(self, until):
         """Find the first channel that this wallet opened with this miner since the attempt began, and save it with the attempt. -> whether
         that is done. The wallet's address is compared here. After `until` nothing is written."""
@@ -220,7 +266,9 @@ class Lookup:
                 mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == self.me and channel_url(x.get("channelId"))
                         and x["channelId"] not in others and x["openedAt"] >= self.since * 1000]
                 if not mine or time.monotonic() > until: return False
-                return c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], self.aid)).rowcount > 0      # a later one is another open
+                if not c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], self.aid)).rowcount: return False      # a later one is another open
+                self.channel = mine[0][1] if len(mine) == 1 else None      # two opens at once: which one is ours is not sure enough to stop the CLI
+                return True
             finally: c.close()
         except Exception: return False
     def end(self, failed):
@@ -230,14 +278,16 @@ class Lookup:
         self.over.set()
         if failed and self.t: self.t.join(LAST_LOOK)
 
-def run_session(a, o, prompt, max_tokens):
+GAVE_UP = "the miner gave up this session before it did any work; its escrow stays locked until its refund is claimed"
+NO_REPLY = "paid on the chain, but no reply received"
+def run_session(a, o, prompt, max_tokens, gone=None):
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
           ["--network", "testnet", "--keystore", a.keystore] + (["--password-env", a.password_env] if a.password_env else []) + \
           ["session", "run", "--miner", o["miner"], "--model", o["model"], "--prompt", prompt, "--max-flop", f"{o['escrow']:g}",
            "--max-tokens", str(max_tokens), "--max-duration", str(a.duration), "--via", "offer", "--indexer", o["indexer"],
            "--endpoint", o["endpoint"], "--json"]
     try:
-        rc, stdout, stderr = run_cli(cmd, a.duration + 600); out = stdout + "\n" + stderr
+        rc, stdout, stderr = run_cli(cmd, a.duration + 600, gone); out = stdout + "\n" + stderr
     except subprocess.TimeoutExpired:
         return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (stopped): check the wallet's channels")
     j = {}
@@ -254,6 +304,7 @@ def run_session(a, o, prompt, max_tokens):
         extra = {k: j.get(k) for k in ("completion_tokens", "finish_reason", "cooperative", "verified_turns")}
         extra = {k: v if isinstance(v, (int, float, str)) else None for k, v in extra.items()}   # scalars only (a bool is an int)
         return dict(state="settled", channel=ch, settle_tx=j.get("settle_tx"), reply=j.get("reply"), detail="settled", **extra)
+    if gone and gone.is_set(): return dict(state="unknown", channel=ch, detail=GAVE_UP)
     detail = (j.get("message") or j.get("error") or j.get("code") or out.strip()[-300:])
     detail = detail if isinstance(detail, str) else json.dumps(detail)
     if not ch and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
@@ -533,7 +584,7 @@ def cmd_run(a):
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], typical=typical(st, o["miner"]),
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
                 look = Lookup(a.db, aid, o["miner"], me); lost = False
-                try: r = run_session(a, o, j["prompt"], mt); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
+                try: r = run_session(a, o, j["prompt"], mt, look.gone); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
                 finally: look.end(lost)
                 why = None
                 if r["state"] == "settled":                        # checked before the UPDATE so the verdict is stored with it
@@ -546,6 +597,11 @@ def cmd_run(a):
                               "finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
                               (r["state"], r.get("channel") or (seen if r["state"] != "noffer" else None), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
                                r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
+                ch = r.get("channel") or look.channel          # (not one that may be another program's)
+                if r["state"] == "unknown" and me and channel_url(ch):      # stored as held first: whatever stops this question, the line can't run again
+                    note(c, phase="between", note="asking the explorer whether this session was paid"); tx = paid_by(ch)
+                    if tx is not None:
+                        r = dict(state="settled", detail=NO_REPLY); c.execute("UPDATE attempts SET state='settled', settle_tx=?, detail=? WHERE id=? AND state='unknown'", (tx or None, NO_REPLY, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
                 log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}", in_view=r["state"] == "settled")
@@ -751,13 +807,13 @@ def view(s, mode="watch", keys=None):
         if "settled" in st:
             x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
             if x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
-            else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted"
+            else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted" if x["detail"] == "settled" else "paid, but no reply received"      # the chain or `resolve` says paid, not the CLI
             if len(real) > 1: r["note"] += f"; {len(real) - 1} earlier tr{'y' if len(real) == 2 else 'ies'} failed"
         elif lid == cur and phase == "in_session" and "opening" in st:
             use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="in session", note="not settled yet")
         elif "opening" in st or "unknown" in st:
             x = [x for x in xs if x["state"] in ("opening", "unknown")][-1]; use(x); r["state"] = "HELD"
-            r["note"] = ("interrupted, outcome unknown" if x["state"] == "opening" else "unknown: " + scrub(x["detail"])) + \
+            r["note"] = "miner gave up; claim the escrow back" if x["detail"] == GAVE_UP else ("interrupted, outcome unknown" if x["state"] == "opening" else "unknown: " + scrub(x["detail"])) + \
                         ": check the wallet's channels, then resolve"
         elif guards.get(lid):
             r.update(state="skipped", try_="–", note=scrub(guards[lid]))
@@ -813,9 +869,9 @@ def view(s, mode="watch", keys=None):
         if x["id"] > top: ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {scrub(x['miner'] or '–')[:8]}, escrow cap {x['escrow'] or 0:.1f}"))
         if x["state"] != "opening" and (x["id"] > top or x["id"] in running):
             d = scrub(x["detail"])[:90]
-            txt = {"settled": "settled" + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
+            txt = {"settled": "settled" + (", no reply received" if x["detail"] != "settled" else "") + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
                               (f", finish {scrub(x['finish_reason'])}" if x["finish_reason"] else ""),
-                   "failed": f"failed: {d}", "unknown": f"unknown: {d}", "noffer": f"refused before a channel: {d}"}.get(x["state"], scrub(x["state"]))
+                   "failed": f"failed: {d}", "unknown": "held, the miner gave up before any work" if x["detail"] == GAVE_UP else f"unknown: {d}", "noffer": f"refused before a channel: {d}"}.get(x["state"], scrub(x["state"]))
             ev.append((x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
     ev.sort(reverse=True)
     v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # what the run does now is in INFO

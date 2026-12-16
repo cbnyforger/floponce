@@ -62,10 +62,26 @@ For each line, in order:
 
 | Outcome | Meaning | Next |
 |---|---|---|
-| `settled` | channel settled, reply stored | line done, never paid again |
+| `settled` | channel settled, reply stored (or paid on the chain, but no reply received) | line done, never paid again |
 | `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
 | `failed` | no channel opened | retry on another miner, up to `--tries` |
-| `unknown` | a channel exists but the CLI didn't report a settle (or timed out) | **held**: check it yourself, then `resolve` |
+| `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up) | **held**: check it yourself, then `resolve` |
+
+While a session runs, the run asks the block explorer every 30 seconds what became of its channel, and once or twice more
+if the session ends without a clear result (not with `--no-explorer`). Two answers change something; no answer never does:
+
+- **The miner gave up.** It released the capacity it had reserved for the session (`CapacityReservationDropped` on the
+  chain) and there is no sign of work. The official CLI doesn't notice and would wait until the time limit. If the same is
+  true a minute later, the run stops the CLI, holds the line and goes on with the next one.
+- **The session was paid**, though the CLI ended without saying so. The line is done: `paid, but no reply received`. A
+  line that you `resolve` with `--settled` reads the same.
+
+**The escrow of a held line doesn't come back by itself.** If the session was never paid, the wallet that opened it can
+claim the escrow with the chain call `computeChannel.timeout`, once the channel is older than `--duration`. The chain
+counts that in blocks of one second, but a block takes longer: 1,200 blocks were about 48 minutes in December 2026. The
+official CLI (0.12.1) makes this claim only for a session that it is still running at that time, and has no command for
+it. floponce can't make it. Until the claim, the miner could still settle, so wait for it before you `resolve` with
+`--retry`.
 
 `--cap` (default 20) limits the opened sessions in a ledger, ever. Use a new `--db` for a new budget.
 

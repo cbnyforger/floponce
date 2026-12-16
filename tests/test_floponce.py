@@ -593,11 +593,14 @@ ME, SEEN = "5WalletOfThisRun", "0x" + "a" * 64
 class Explorer(http.server.BaseHTTPRequestHandler):
     """A block explorer that lists, next to this run's channel, the ones that are not it."""
     def do_GET(self):
+        if "/events" in self.path: return self.events()
         self.server.asked.append((self.path, str(self.headers))); kind = self.server.kind; miner = self.path.split("miner=")[-1]; t = int(time.time() * 1000)
         row = lambda agent, ch, at, m=miner: dict(agent=agent, miner=m, channelId=ch, openedAt=at, status="open")
         rows = [row("5SomebodyElse", "0x" + "1" * 64, t + 9000), row(ME, "0x" + "2" * 64, t - 60000), row(ME, "0x" + "3" * 64, t + 9000, "5OtherMiner"), row(ME, "0x4\x1b]8;;", t + 9000),
                 row(ME, "0x" + "5" * 64, None), row(ME, SEEN, t), row(ME, "0x" + "6" * 64, t + 50)]
         if kind == "late" and len(self.server.asked) < 2: rows = rows[:5]
+        if kind == "one": rows = rows[:6]                  # only one that can be this run's
+        if kind == "new": rows = [row(ME, f"0x{len(self.server.asked):064x}", t)]
         how, _, s = kind.partition(":"); time.sleep(6 if kind == "hangs" else float(s) if how == "slow" else 0)
         body = {"garbage": "<html>", "list": "[1]", "odd": json.dumps({"data": [None, 7]}), "none": json.dumps({"data": rows[:5]})}.get(kind, json.dumps({"data": rows}))
         try:
@@ -606,25 +609,35 @@ class Explorer(http.server.BaseHTTPRequestHandler):
             if kind == "trickle": [(self.wfile.write(body[i:i + 1]), self.wfile.flush(), time.sleep(.2)) for i in range(25)]; return
             for i in range(0, len(body), n): self.wfile.write(body[i:i + n]); self.wfile.flush(); time.sleep(float(s) / 10 if how == "drip" else 0)      # never silent for long
         except OSError: pass                              # the run was over first
+    def events(self):
+        """The events of one channel: what `fates` says for this question, and for every one after the last."""
+        x = self.server; x.events.append((time.monotonic(), self.path)); how = (x.fates or ["open"])[min(len(x.events), len(x.fates or [1])) - 1]; ch = self.path.split("/")[3]
+        row = lambda e, final=True, ch=ch: dict(event="computeChannel." + e, observationHead="finalized" if final else "best", extrinsicHash="0xpaid", data=dict(channelId=ch))
+        rows = [row("ChannelOpened"), *(row(w.rstrip("~"), not w.endswith("~")) for w in how.split("+") if w in self.WORDS for w in [self.WORDS[w]])]
+        if how == "stranger": rows = [row("ChannelOpened"), row("CapacityReservationDropped", ch="0x" + "7" * 64)]
+        if how == "nothing": rows = []
+        try: self.send_response(503 if how == "down" else 200); self.end_headers(); self.wfile.write(b"<html>" if how == "garbage" else json.dumps({"data": [None] if how == "odd" else rows}).encode())
+        except OSError: pass
+    WORDS = dict(drop="CapacityReservationDropped", best="CapacityReservationDropped~", work="SessionEvidenceRegistered", work_="SessionEvidenceRegistered~", paid="Settled", paid_="Settled~")
     def log_message(self, *a): pass
 
 # `run` with another explorer, its questions after .1 s, and a time limit of a few seconds for the CLI
 EXPLORED = """import importlib.util, random, sys
 s = importlib.util.spec_from_file_location("floponce", sys.argv[1]); f = importlib.util.module_from_spec(s); s.loader.exec_module(f); random.seed(7)
-f.EXPLORER, f.LOOK_AT, f.ASK, f.LAST_LOOK, limit, run = sys.argv[2], (.1,), 1.6, 2, float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _: run(cmd, limit)
+f.EXPLORER, f.LOOK_AT, f.ASK, f.LAST_LOOK, limit, run = sys.argv[2], (.1,), 1.6, 2, float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _, *gone: run(cmd, limit, *gone); f.CHECK, f.GRACE, f.AGAIN = .2, .6, .3
 sys.argv = sys.argv[3:]; f.main()"""
 class E(unittest.TestCase):
     """The channel of the session that runs, from the block explorer."""
     @classmethod
     def setUpClass(cls):
         cls.srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=cls.srv.serve_forever, daemon=True).start(); cls.ix = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.ex = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Explorer); cls.ex.daemon_threads = True; cls.ex.asked, cls.ex.kind = [], "ok"
+        cls.ex = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Explorer); cls.ex.daemon_threads = True; cls.ex.asked, cls.ex.kind, cls.ex.events, cls.ex.fates = [], "ok", [], []
         threading.Thread(target=cls.ex.serve_forever, daemon=True).start(); cls.url = f"http://127.0.0.1:{cls.ex.server_port}"
     @classmethod
     def tearDownClass(cls):
         for x in (cls.srv, cls.ex): x.shutdown(); x.server_close()
     def setUp(self):
-        self.ex.asked.clear(); self.ex.kind = "ok"; self.new()
+        self.ex.asked.clear(); self.ex.kind = "ok"; self.ex.events.clear(); self.ex.fates = []; self.new()
     def new(self):
         self.d = tempfile.mkdtemp(); self.db, self.log, self.jobs, self.reg, self.key = (os.path.join(self.d, x) for x in ("l.db", "calls", "jobs.jsonl", "reg.db", "key.json"))
         Path(self.d, "cli").write_text(FAKE); Path(self.jobs).write_text(json.dumps({"id": "l0", "key": "k#1", "prompt": "Summarise: " + "text " * 100}) + "\n")
@@ -650,6 +663,47 @@ class E(unittest.TestCase):
         (path, headers), = self.ex.asked; self.assertEqual(path, f"/api/compute-channels?limit=100&miner={self.calls()[0]}")          # one question, about the miner
         for private in (ME, "SECRET", "key.json", "Summarise"): self.assertNotIn(private, path + headers)
         self.assertIn("User-Agent: floponce/0.1\n", headers)
+    GAVE_UP = [("unknown", SEEN, "the miner gave up this session before it did any work; its escrow stays locked until its refund is claimed")]
+    def test_a_session_that_the_miner_gave_up_is_stopped_and_held(self):
+        self.ex.kind, self.ex.fates = "one", ["open", "drop"]; t0 = time.monotonic(); rc, out, _ = self.run_("sleep"); took = time.monotonic() - t0
+        self.assertEqual((rc, self.rows(what="state, channel, detail"), len(self.calls())), (0, self.GAVE_UP, 1)); self.assertLess(took, 12)      # not the 20 s limit, and not tried again
+        self.assertEqual(self.rows(self.reg, "state"), [("unknown",)]); at = [t for t, _ in self.ex.events]; self.assertGreaterEqual(at[2] - at[1], .6); self.assertEqual(len(at), 4)      # open, gave up, gave up after the grace; then once: not paid
+        self.assertEqual({p for _, p in self.ex.events}, {f"/api/compute-channels/{SEEN}/events?limit=50"}); self.assertEqual(subprocess.run(["pgrep", "-f", self.d + "/cli"], capture_output=True).returncode, 1)      # nothing of the CLI is left
+        self.assertEqual(self.run_("ok")[0], 0); self.assertEqual(len(self.calls()), 1); self.assertIn("marked failed", self.tool("resolve", "l0", "--retry")); self.ex.fates = []      # held until somebody says so
+        Path(self.jobs).write_text("".join(json.dumps({"id": f"l{i}", "prompt": "Summarise: " + "text " * 100}) + "\n" for i in (1, 2))); self.ex.kind, self.ex.fates = "new", ["drop"]; self.run_("sleep")
+        self.assertEqual(len(self.calls()), 3); self.assertEqual([r[0] for r in self.rows()], ["failed", "unknown", "unknown"])                # and the next line gets its turn
+    def test_only_a_final_drop_without_any_work_stops_the_cli(self):
+        f = load_tool(); f.EXPLORER, f.CHECK, f.GRACE, f.ASK = self.url, .02, .06, 1.6
+        for fates, gone in ((["drop"], True), (["open", "open", "drop"], True), (["drop", "down", "drop"], True), (["drop", "nothing", "drop", "open"], True), (["down", "drop", "open"], False), (["drop", "work+drop"], False), (["work+drop"], False), (["drop", "drop+work_"], False), (["drop", "drop+paid_"], False), (["drop", "drop+paid"], False), (["best"], False),
+                            (["drop", "open"] * 6 + ["open"], False), (["drop", "stranger"], False), (["stranger"], False), (["nothing"], False), (["down"], False), (["garbage"], False), (["odd"], False), (["drop", "down"], False), (["open"], False)):
+            self.ex.events.clear(); self.ex.fates = fates; look = f.Lookup(self.db, 1, "5M", None); look.channel = SEEN; w = threading.Thread(target=look.watch); w.start(); w.join(.4); look.over.set(); w.join(5)
+            self.assertEqual(look.gone.is_set(), gone, fates); self.assertGreaterEqual(len(self.ex.events), 3 if "down" in fates or gone and len(fates) > 1 else 2, fates)
+        for fates in (["drop", "work+drop"], ["down"]):                                                          # a whole run: the CLI ends by itself, with its reply
+            self.setUp(); self.ex.kind, self.ex.fates = "one", fates; self.run_("ok", wait=1.8); self.assertEqual((self.rows(what="state, channel, detail"), len(self.calls())), ([("settled", "0xabc", "settled")], 1), fates); self.assertGreaterEqual(len(self.ex.events), 2, fates)
+        self.setUp(); self.ex.kind, self.ex.fates = "one", ["drop", "down", "drop"]; self.run_("sleep"); self.assertEqual(self.rows(what="state, channel, detail"), self.GAVE_UP)      # a failed question only delays
+        self.setUp(); self.ex.fates = ["drop"]; self.run_("ok", wait=1.8); self.assertEqual((self.rows(what="detail"), self.ex.events), ([("settled",)], []))        # two channels that could be ours: none is sure enough
+    def test_without_a_channel_or_the_explorer_the_session_goes_on(self):
+        for kind, extra, url in (("none", (), None), ("error", (), None), ("one", ("--no-explorer",), None), ("one", (), "http://127.0.0.1:9")):
+            self.setUp(); self.ex.kind, self.ex.fates = kind, ["drop"]; rc, _, _ = self.run_("ok", *extra, wait=1.2, url=url); self.assertEqual((rc, self.rows(what="state, detail"), self.ex.events), (0, [("settled", "settled")], []), kind)
+    def test_a_reply_at_the_last_moment_still_counts(self):
+        Path(self.d, "cli").write_text(FAKE.replace('elif mode == "sleep": import time; time.sleep(60)', 'elif mode == "sleep":\n    import signal\n    def last(*a): print(json.dumps({"reply": "A summary. " * 200, "channel": "0xabc", "settle_tx": "0xdef"}), flush=True); os._exit(0)\n    signal.signal(signal.SIGTERM, last); time.sleep(60)'))
+        self.ex.kind, self.ex.fates = "one", ["drop"]; self.run_("sleep"); self.assertEqual(self.rows(what="state, channel, settle_tx, detail"), [("settled", "0xabc", "0xdef", "settled")])
+    def test_a_session_paid_on_the_chain_is_never_held_or_paid_again(self):
+        ch = "0x" + "9" * 64; paid = [("settled", ch, "0xpaid", None, "paid on the chain, but no reply received")]; what = "state, channel, settle_tx, reply, detail"
+        for fates, n in ((["paid"], 1), (["open", "paid"], 2), (["down", "paid"], 2), (["paid_", "work+paid"], 2)):
+            self.setUp(); self.ex.fates = fates; rc, out, _ = self.run_("errchannel", wait=0); self.assertEqual((rc, self.rows(what=what), self.rows(self.reg, "state"), len(self.ex.events)), (0, paid, [("settled",)], n), fates)
+            self.run_("ok"); self.assertEqual(len(self.calls()), 1); self.assertNotIn("HELD", self.tool("status")); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertIn("settled   no reply received", re.sub(" {3,}", "   ", self.tool("watch", "--once")))
+        for fates, n in ((["open"], 2), (["paid_"], 2), (["down"], 2), (["garbage"], 2), (["drop"], 1), (["stranger"], 2)):
+            self.setUp(); self.ex.fates = fates; self.run_("errchannel", wait=0); self.assertEqual((self.rows(), self.rows(self.reg, "state"), len(self.ex.events)), ([("unknown", ch)], [("unknown",)], n), fates)
+            self.run_("ok"); self.assertEqual(len(self.calls()), 1)
+            if fates == ["open"]: self.tool("resolve", "l0", "--settled", "--registry", self.reg); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertNotIn("reply accepted", self.tool("watch", "--once"))      # by hand: the same
+        self.setUp(); self.ex.fates = ["paid"]; self.run_("errchannel", "--no-explorer", wait=0); self.assertEqual((self.rows(), self.ex.events), ([("unknown", ch)], []))
+    def test_ctrl_c_during_that_question_leaves_the_line_held(self):
+        self.ex.fates = ["open"]; p = self.start("errchannel", wait=0, url=self.url)
+        for _ in range(200):
+            if self.ex.events: break
+            time.sleep(.02)
+        p.send_signal(__import__("signal").SIGINT); _, err = p.communicate(timeout=20); self.assertIn("l0 is HELD until resolve", err); self.assertEqual(self.rows(), [("unknown", "0x" + "9" * 64)])
     FAILS = (("fail", ["failed"] * 3), ("nooffer", ["noffer"] * 2), ("fee", ["noffer"] * 2))          # what the CLI says without naming a channel, and what the run does then
     HELD = [("unknown", SEEN)]
     def test_the_explorer_changes_nothing_when_the_cli_names_the_channel_or_is_stopped(self):
@@ -1063,6 +1117,10 @@ class V(unittest.TestCase):
         self.assertEqual(sorted(set(seen)), [0, 3, 8]); self.assertEqual(seen, sorted(seen, reverse=True)); old = self.ledger(*[(l, s, None, *d) for l, s, _, *d in xs[:3]]); self.assertEqual(old["insights"], [])       # a short terminal drops the fixed notes first
         for h in range(16, 60): self.assertTrue({len(self.text(x, 112, h)) <= h for x in (v, old)} == {True}); self.assertNotIn("INFO", " ".join(self.text(old, 112, h)) if len(info(self.text(old, 112, h))) == 0 else "")
         for h in (*range(16, 62), None): self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", "\n".join(self.text(self.long_run(4, 8), 112, h)))), 1, h)        # said in STATUS when the notes are gone
+    def test_what_the_chain_said_is_in_the_note_and_the_log(self):
+        v = self.ledger(("l1", "settled", 4), ("l2", "settled", 4, self.f.NO_REPLY), ("l3", "unknown", 3, self.f.GAVE_UP), ("l4", "unknown", 30, "CLI still running"), ("l5", "settled", 30, "CLI still running"), line="l6", max_fee=50)
+        notes = {r["line"]: (r["state"], r["note"]) for r in v["rows"]}; self.assertEqual([notes[f"l{i}"] for i in range(1, 6)], [("settled", "reply accepted"), ("settled", "paid, but no reply received"), ("HELD", "miner gave up; claim the escrow back"), ("HELD", "unknown: CLI still running: check the wallet's channels, then resolve"), ("settled", "paid, but no reply received")])
+        s = "\n".join(self.text(v)); self.assertIn(" miner gave up; claim the escrow back ", s); self.assertIn(" paid, but no reply received ", s); self.assertRegex(s, r"l3  held +the miner gave up before any work"); self.assertRegex(s, r"l5  settled +no reply received, 500 tokens")
     def test_status_is_one_line_if_it_fits(self):
         ended = lambda w, **k: self.sections(self.text(self.f.view(self.snap([], dict(dict(phase="stopped", stop_reason="interrupted (Ctrl-C)", cap=2, tries=3, updated_ts=190, lines='[{"id": "a"}]'), **k))), w))["STATUS"]; t = self.f.clock(190)
         self.assertEqual(ended(112), [f"● DONE: interrupted (Ctrl-C) {t}  ·  0 of 1 lines finished  ·  1 queued"]); self.assertEqual(ended(60), [f"● DONE: interrupted (Ctrl-C) ({t})", "• 0 of 1 runnable lines finished  ·  1 queued"])
