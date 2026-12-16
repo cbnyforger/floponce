@@ -129,10 +129,11 @@ Add `--pick fast` to a run, and the ones that settled fast are picked more often
 `start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only
 reads the ledger and never spends.
 
-<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal after a run that finished. At the top: the floponce name, a PAID RUN badge and the time, then SETTLED MAX 7.2 FLOP, 8 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines, hello-1 to hello-8, each settled on its first try with its miner, 0.9 FLOP at most, the time it took, its tokens and the note: reply accepted. Below: STATUS says DONE, end of the job file, 8 of 8 lines finished; RECENT MINERS lists four miners with two settled sessions each; then LOG and INFO." width="100%"></p>
+<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal during a run. At the top: the FLOPONCE logo two rows high, a PAID RUN badge and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines: hello-1 and hello-4 settled with the note reply accepted; hello-2 settled with the note paid, but no reply received; hello-3 HELD with the note miner gave up; claim the escrow back; hello-5 in session for 2:12 of 30:00, with a link to the block explorer; hello-6 to hello-8 queued. Below: STATUS says LIVE, 4 of 8 lines finished; then RECENT MINERS, LOG and INFO." width="100%"></p>
 
-This is a paid run after its last line, with made-up data: all eight lines settled, and every reply was accepted. `watch`
-shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
+This is a paid run at its fifth line, with made-up data. Three lines settled, one of them without a reply. One miner gave up:
+floponce moved on after three minutes, and that line stays HELD, so it is never paid twice. `watch` shows
+`READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
 [Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies or wallet details, and no
