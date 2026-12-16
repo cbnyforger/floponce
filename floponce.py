@@ -14,7 +14,7 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, atexit, fcntl, json, math, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
+import argparse, atexit, collections, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
@@ -579,6 +579,39 @@ def mmss(s): return f"{int(s) // 60}:{int(s) % 60:02d}" if s is not None and s >
 LIVE_LABEL = {"LIVE": "LIVE (pid ok)", "LIVE?": "LIVE? (pid ok, start time unknown)", "STALE": "STALE (run gone, no stop record)",
               "DONE": "DONE", None: "no run status (older ledger, or no run yet)"}
 
+# Why a try failed, in a few words: the first that fits. The CLI's own words are long and can name files; they stay in the log.
+CAUSES = ((r"incorrect password|password (environment variable|env var)|password is empty", "wallet password not accepted"),
+          (r"insufficient (asset|fee|free|balance)|balance too low", "wallet balance too low"),
+          (r"RPC unreachable|WebSocket is not connected", "chain node not reachable"), (r"CLI still running after", "time limit reached"),
+          (r"miner acknowledgement timed out|turn \d+ timed out|inference deadline", "miner timed out"), (r"MinerCapacityFullyReserved", "miner had no room"),
+          (r"unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|fetch failed", "connection failed"), (r"timed out|timeout", "timed out"))
+def cause(detail): return next((c for p, c in CAUSES if re.search(p, str(detail or ""), re.I)), None)
+def span(s):
+    """A time in words: 48 s, 4 min, 2.5 h."""
+    return f"{max(1, round(s))} s" if s < 59.5 else f"{int(s / 60 + .5)} min" if s < 5400 else f"{int(s / 1800 + .5) / 2:g} h"
+def insights(att, rs, listed, alive):
+    """What the ledger says about the failures, the speed and the time left, a sentence each; none that too few sessions would carry."""
+    out = []; tries, phase, cur = rs.get("tries"), rs.get("phase"), rs.get("line") if alive else None; by = {}
+    for x in att: by.setdefault(x["line"], []).append(x)
+    took = lambda x: x["end_ts"] - x["ts"] if x["end_ts"] and x["ts"] and x["end_ts"] >= x["ts"] else None      # None: an older ledger, or interrupted
+    whys = [cause(x["detail"]) for x in reversed(att) if x["state"] == "failed"]
+    for why, n in collections.Counter(w for w in whys if w).most_common(1):
+        if n >= 2: out.append(f"{n} of {len(whys)} failures: {why}.")
+    paid = [took(x) for x in att if x["state"] == "settled" and x["detail"] == "settled" and took(x) is not None]      # not those that `resolve` settled
+    if len(paid) >= 3: out.append(f"Settled in {span(statistics.median(paid))} typical, {span(max(paid))} slowest ({len(paid)} sessions).")
+    def over(lid):                                         # this run doesn't open the line again
+        st = [x["state"] for x in by.get(lid, []) if x["state"] != "noffer"]
+        if lid == cur and phase == "in_session" and "opening" in st: return False
+        return bool({"settled", "unknown", "opening"} & set(st) or tries and len(st) >= tries)
+    ended = sorted((xs[-1]["end_ts"], sum(map(took, xs))) for lid, xs in by.items() if over(lid) and None not in map(took, xs))[-10:]
+    ids = [x["id"] for x in listed]; left = [x["id"] for x in listed[ids.index(cur) if cur in ids else 0:] if not x.get("guard") and not over(x["id"])]
+    if alive and not rs.get("dry_run") and len(ended) >= 3:      # sessions and failed tries, not the waits for the wallet or the fee
+        room = rs["cap"] - sum(x["state"] != "noffer" for x in att) + (phase == "in_session") if rs.get("cap") is not None else len(left); n = min(room, len(left))
+        m = max(1, int(n * sum(s for _, s in ended) / len(ended) / 60 + .5)); m = m if m < 10 else 5 * int(m / 5 + .5)
+        if n > 0: out.append(f"About {f'{m} min' if m < 120 else f'{int(m / 30 + .5) / 2:g} h'} left for {n}{f' of {len(left)}' if n < len(left) else ''} line{'s' if len(left) > 1 else ''}"
+                             f"{' (CAP)' if n < len(left) else ''}, at the pace of the last {len(ended)}.")
+    return out
+
 def view(s, mode="watch", keys=None):
     """What the screen says. Every state is a word; the INFO notes say what the numbers are and are not. `keys`: the Keys of the
     terminal the screen is on, if it has any."""
@@ -634,7 +667,8 @@ def view(s, mode="watch", keys=None):
                       ("POOL", str(rs["pool"]) if rs.get("pool") is not None else "–", "eligible", False),
                       ("FEE", f"{fee:.1f}x" if fee is not None and not dry else "–", "dry run" if dry else "", bool(fee and mf and fee > mf))],
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
-             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf)
+             squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf,
+             insights=insights(att, rs, listed, alive))
     if alive and phase == "in_session":
         op = [x for x in by.get(cur, []) if x["state"] == "opening"]
         now_ = (f"{scrub(cur)} in session on {scrub(rs.get('miner'))}: {mmss(t_now - op[-1]['ts'] if op else 0)} of "
@@ -645,13 +679,13 @@ def view(s, mode="watch", keys=None):
     else: now_ = ("no run status in this ledger (an older floponce, or no run yet): attempts only", "grey")
     last = max([rs.get("updated_ts") or 0] + [x["end_ts"] or x["ts"] or 0 for x in att])
     # (pieces, is it a standing note that a short terminal may drop?)
-    v["info"] = [([("SETTLED MAX is the offer minimum, not a receipt", "grey")], True), ([("CAP counts failed and held lines", "grey")], True)]
+    v["info"] = [([("SETTLED MAX adds the offer minimums. It is not the bill.", "grey")], True), ([("CAP counts failed and held lines. A refusal does not.", "grey")], True)]
     if last: v["info"].append(([(f"last event {clock(last)}" + (f"  ·  {LIVE_LABEL[live]}" if alive else ""), "grey")], False))
     v["info"].append(([now_], False))
     if dry: v["info"].append(([("dry run: nothing is opened or paid", "grey")], False))
     if held and not alive:
         v["info"].append(([("HELD", "AMBER"), (f": {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run skips these lines until you resolve them", "amber")], False))
-    elif alive and not dry: v["info"].append(([("a line in session stays ", "grey"), ("HELD", "AMBER"), (" until resolve", "grey")], True))
+    elif alive and not dry: v["info"].append(([("Stopping a session leaves that line ", "grey"), ("HELD", "AMBER"), (" until you resolve it.", "grey")], True))
     word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused"}; per = {}
     for x in reversed(att[-40:]):
         m = scrub(x["miner"] or "–")[:8]; w = word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
@@ -737,9 +771,9 @@ def doing(v):
            ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["miners"] else "BETWEEN SESSIONS")
 
 # What a short terminal gives up, in this order. A step is taken only if fewer than LINES_KEPT of the job's lines would fit before it.
-GIVES = ("second row above LOG", "wide spacing", "table spacing", "INFO", "a row per miner", "RECENT MINERS", "long LOG", "LOG", "last rule",
+GIVES = ("second row above LOG", "wide spacing", "table spacing", "notes", "INFO", "a row per miner", "RECENT MINERS", "long LOG", "LOG", "last rule",
          "connector", "first rule", "facts", "counts", "STATUS rule", "spacing", "labels", "figures")
-LINES_KEPT = (8,) * 6 + (6, 6, 5, 5, 4, 4, 4) + (3,) * 5
+LINES_KEPT = (8,) * 7 + (6, 6, 5, 5, 4, 4, 4) + (3,) * 5
 def screen(v, width, height=None, art=True, links=False):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. The table has the lines in the
     order of the job file. The one in session, or the one that waits, is expanded: a tinted block (styles ending in @run or @wait) with a
@@ -834,8 +868,13 @@ def screen(v, width, height=None, art=True, links=False):
     elif title == "WAITING" and run is not None or not alive: says = lambda all_: []       # the detail line or the first row says it
     else: word = "" if now_.startswith(title.lower()) else title.lower() + ": "; says = lambda all_: [[(word, "grey"), (now_, "")]]
     counts = [p for i, (c, k) in enumerate(v["counts"]) for p in ((", " if i else "", "grey"), (shown(c), STATE[k].lower() or "grey"))]
-    one_row = size(counts) + len(v["progress"]) + 7 + 14 * (alive and title != "IN SESSION") <= W       # with room for "1 in session, ", so a session doesn't move the panels
-    counts = [[(v["progress"], "")] + [("  ·  ", "dot")] + counts] if one_row else [[(v["progress"], "")], counts]
+    # On the first row if there is room, else on one or two of their own. During a run the room is for the longest numbers and for
+    # settled, in session and queued, whatever there is now: so the panels don't move when a session opens or ends.
+    digits = len(str(total)); ks = {k for _, k in v["counts"]} | {"settled", "in session", "not run"}
+    needs = max(size(counts), sum(digits + 3 + len(shown(k)) for k in ks) - 2) if alive else size(counts); lead = len(v["progress"].lstrip("0123456789")) + digits
+    first = [(re.sub(r" \(([\d:]+)\)$", r" \1", t), st) for t, st in status[0]]; joins = size(first) + lead - len("runnable ") + needs + 10 <= W
+    if joins: status, counts = [joined([first, [(v["progress"].replace("runnable ", ""), "")], counts], ("  ·  ", "dot"))], []
+    else: counts = [[(v["progress"], "")] + [("  ·  ", "dot")] + counts] if lead + needs + 7 <= W else [[(v["progress"], "")], counts]
     held = [r for r in rows if r["state"] == "HELD"]
     if held:                                               # what is at risk and what to do, whatever the table has room for
         amount = sum(float(r["max"]) for r in held if r["max"] != "–"); risk = f"up to {amount:.1f} FLOP at risk: " if amount else ""
@@ -846,10 +885,10 @@ def screen(v, width, height=None, art=True, links=False):
         facts.remove(skips); more = [((risk or "outcome unknown: ") + "check the wallet's channels", "amber")]; long = skips + [("  ·  ", "dot")] + more
         held = [long] if size(long) + 2 <= W else [skips, more]
     fixed = [ps for ps, standing in v["info"] if standing]
-    if alive and not dry and v["max_fee"]: fixed.insert(-1, [(f"FEE waits while the multiplier is above {v['max_fee']:g}x", "grey")])
-    if alive and not dry: fixed.insert(-1, [("one step: open + serve + settle; no progress until the CLI exits", "grey")])
+    if alive and not dry and v["max_fee"]: fixed.insert(-1, [(f"FEE waits while the multiplier is above {v['max_fee']:g}x.", "grey")])
+    if alive and not dry: fixed.insert(-1, [("One step: open, serve, settle. No progress shows until the CLI exits.", "grey")])
     def state(has):                                        # (under() adds the row that a wait doesn't need here, so the panels keep their size)
-        return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("INFO")) + news + counts * has("counts") + held + facts * has("facts")]
+        return [status[0]] + [bullet(ps) for ps in seen * has("facts") + says(not has("notes")) + news + counts * has("counts") + held + facts * has("facts")]
 
     def event(x):                                          # what happened, then the figures, or the error code and the CLI's words
         what, sign, rest = re.match(r"(.*?)(?:([,:]) (.*))?$", x, re.S).groups()
@@ -882,11 +921,13 @@ def screen(v, width, height=None, art=True, links=False):
     def above(has): return [top] + [[("─" * W, BORDER)]] * has("first rule") + [[]] * has("spacing") + (figures if has("figures") else []) + [[]] * gaps(has)
     def gaps(has): return has("spacing") * (1 + has("wide spacing"))
     def under(has, measure=False):
-        """Everything under the table. measure: with the rows that a short LOG or a wait leaves out, so what is above stays in place."""
+        """Everything under the table. measure: with the rows that a short LOG, a wait or a young ledger leaves out, so what is above stays in place."""
         g = [[]] * gaps(has); full = 5 if has("long LOG") else 3; o = g + [rule("STATUS", "this run")] * has("STATUS rule") + state(has) + [[]] * (measure and title == "WAITING" and not news)
         if has("RECENT MINERS"): o += g + [rule("RECENT MINERS", "one session at a time, not parallel lanes")] + (each if has("a row per miner") else one)
         if has("LOG"): o += g + [[]] * has("second row above LOG") + [rule("LOG", "from the ledger")] + log_[:full] + [[]] * (full - len(log_) if measure else 0)
-        if has("INFO") and fixed: o += g + [rule("INFO")] + [bullet(ps) for ps in fixed]
+        info = [bullet([(t, "")]) for t in v["insights"]] + [bullet(ps) for ps in fixed] * has("notes")
+        if measure and alive and not dry: info += [[]] * (3 - len(v["insights"]))       # the first sessions bring these, one by one
+        if has("INFO") and info: o += g + [rule("INFO")] + info
         if v["key"]: o += ([[], [("─" * W, BORDER)]] if has("last rule") else []) + [[], []] * has("spacing") + [footer(has("LOG"))]
         return o
     n = min(total, 40)

@@ -139,7 +139,7 @@ python3 floponce.py                            # bare, in a terminal, with an ex
   `TERM=dumb` are respected.
 
 Every state has the same layout, and the panels keep their place from session to session: the run's figures, the lines of the
-job, `STATUS` (what is true now), `RECENT MINERS`, `LOG`, and `INFO` (what the figures mean).
+job, `STATUS` (what is true now), `RECENT MINERS`, `LOG`, and `INFO` (what the ledger tells, and what the figures mean).
 
 What the labels mean:
 
@@ -148,8 +148,8 @@ What the labels mean:
 - **Keys**: the last row lists what you can press. `c` clears the LOG on this screen; newer entries appear as usual, and the
   ledger keeps every entry. `k` asks the program that holds the wallet to finish; it is listed only during that wait and only
   with `--wallet-stop-file`. `watch` has `c` and `q`. Without a terminal to type in, or in the background, there are no keys.
-- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up (the offer minimum, not a receipt). A session can
-  cost less. The chain has the real figures.
+- **`SETTLED MAX`**: the escrow caps of the settled sessions, added up: the minimums of their offers. It is not the bill:
+  a session can cost less. The chain has the real figures.
 - **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check. `INFO` names the multiplier above
   which the run waits (`--max-fee-multiplier`).
@@ -169,16 +169,23 @@ What the labels mean:
   progress: the CLI reports nothing while a session runs (open, serve and settle are one step).
 - **`queued`**: a line that has not run yet. After a run stops, its queued lines wait for the next `run`.
 - **`STATUS`** begins with **`LIVE`**, **`STALE`** or **`DONE`**: the run's process is alive (its pid and start time match the
-  ledger), gone without a stop record (a crash or a kill), or stopped, with the reason. Under it are the time of the last
-  event, what the run does now, and how many lines ended in each state.
+  ledger), gone without a stop record (a crash or a kill), or stopped, with the reason. Then, on the same row if it fits, how
+  many lines ended in each state. Under it are the time of the last event and what the run does now.
 - **`HELD: 1 line, up to 1.0 FLOP at risk`**: the escrow caps of the held lines, added up, and what to do next: check the
   wallet's channels, then `resolve` each line. If a stopped or STALE run left held lines, STATUS names them: a new run skips
   them until you `resolve` them. Ctrl-C during a session leaves that line held, and the view says so.
+- **`INFO`** begins with up to three sentences from the ledger. Each appears once there is enough to go by:
+  - `3 of 4 failures: miner timed out.` The most common cause of the failed tries, once it came up twice. Held lines and refused
+    opens are not failures. A cause that floponce doesn't know is not named; the CLI's own words are in `LOG`.
+  - `Settled in 4 min typical, 11 min slowest (6 sessions).` The median and the longest time, from three settled sessions on.
+  - `About 40 min left for 8 lines, at the pace of the last 6.` While a paid run goes on, from three finished lines on: the time
+    that the last finished lines took (ten at most), failed tries included, without the waits for the wallet, the fee or offers.
+    `for 2 of 8 lines (CAP)`: `--cap` ends the run before the others.
 - **`RECENT MINERS`**: floponce runs one session at a time. These are not parallel lanes.
 - The full layout needs about 110 columns, and about 60 rows for a job of 8 lines. A narrower terminal leaves out the TOKENS
-  and TOOK columns and part of the expanded row. A shorter one leaves out, in this order, part of the spacing, `INFO`,
-  `RECENT MINERS`, `LOG`, and parts of `STATUS`. In 24 rows a run still has its figures, the table with the expanded row,
-  `STATUS` and the keys.
+  and TOOK columns and part of the expanded row. A shorter one leaves out, in this order, part of the spacing, `INFO` (first
+  what the figures mean), `RECENT MINERS`, `LOG`, and parts of `STATUS`. In 24 rows a run still has its figures, the table
+  with the expanded row, `STATUS` and the keys.
 - The view shows miners as 8-character prefixes. It never shows replies, the keystore path, the password variable or the
   command line. A channel id is not visible on the screen either, so a screenshot is safe to share, but it is inside the link
   to the explorer: a copy of the terminal's raw output can carry it. The view never opens the run's lock file.

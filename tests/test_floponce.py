@@ -287,7 +287,7 @@ class T(unittest.TestCase):
         self.mixed_ledger(); before = self.ledger_bytes()
         p = self.tool("watch", "--db", self.db); out = p.stdout
         self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY: SPENDS NOTHING"), 1)
-        for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX is the offer minimum, not a receipt", "4/20 opened", "CAP counts failed and held lines",
+        for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX adds the offer minimums. It is not the bill.", "4/20 opened", "CAP counts failed and held lines. A refusal does not.",
                       "RECENT MINERS  one session at a time, not parallel lanes", "LOG  from the ledger", "reply accepted", "3 settled, 1 held",
                       "HELD: l9: a new run skips these lines until you resolve them", "skipped", "5MinerHe"):
             self.assertIn(label, out)
@@ -315,7 +315,7 @@ class T(unittest.TestCase):
         p = self.start_sleeping_run()
         try: out = self.tool("watch", "--db", self.db).stdout
         finally: p.kill(); p.communicate(timeout=20)
-        self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("no progress until the CLI exits", out)
+        self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("No progress shows until the CLI exits.", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
         self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   EXPLORER -      TIME USED: #( \.)+ ")
     def test_bare_command(self):
@@ -828,31 +828,93 @@ class V(unittest.TestCase):
                 self.assertIn("DRY RUN: SPENDS NOTHING" if name == "dry" else badge, s[0]); self.assertEqual("SPENDS NOTHING" in out, mode == "watch" or name == "dry"); self.assertTrue(s[0].endswith("◷ " + v["clock"]))
                 figures = " ".join(" ".join(s[3:5]).split()); self.assertEqual(s[3].split(), "SETTLED MAX CAP POOL FEE MODEL DB".split())
                 for x in [f"{val} {unit}".strip() for _, val, unit, _ in v["metrics"]] + [v["model"], v["db"]]: self.assertIn(x, figures, at)
-                want = [self.f.shown(", ".join(t for t, _ in v["counts"])), v["progress"], " ".join(v["key"] or ())] + [x for m, d in v["miners"] for x in (m, d)]
+                want = [self.f.shown(", ".join(t for t, _ in v["counts"])), " ".join(v["key"] or ())] + [x for m, d in v["miners"] for x in (m, d)]
                 want += [w for _, _, t in v["log"] for w in re.split(r"[:,] ", t, maxsplit=0 if ": " in t else 1)]          # the same words, with the designer's signs
                 for r in v["rows"]: want += [f"{r['line']} {self.f.mark(r['state'])[0]} {self.f.shown(r['state'])} {r['try_']} {r['miner']} {r['max']}", r["took"], re.sub(r"^(\d)(\d{3})$", r"\1,\2", r["tokens"]), r["note"][:30]]
                 for x in want: self.assertIn(" ".join(x.split()), squeezed, at)
+                self.assertEqual(sum(x in squeezed for x in (v["progress"], v["progress"].replace("runnable ", ""))), 1, at)
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
     def test_status_says_what_is_true_now_and_info_what_the_figures_mean(self):
         says = {"starting": "starting", "offers": "between sessions: reading signed offers", "session": "line-1 in session on 5MinerAb: 2:12 of 30:00", "between": "between sessions: last session settled",
-                "dry": "dry run: would open on 5MinerAb, escrow 0.9", "capped": "DONE: cap of 4 opened sessions reached (", "finished": "DONE: end of the job file (", "stale": "STALE: the run (pid ", "none": "no run status in this ledger"}
+                "dry": "dry run: would open on 5MinerAb, escrow 0.9", "capped": "DONE: cap of 4 opened sessions reached ", "finished": "DONE: end of the job file ", "stale": "STALE: the run (pid ", "none": "no run status in this ledger"}
         for name, (_, _, title) in self.STATES.items():
             for mode in ("live", "watch"):
                 v = self.state(name, mode); s = self.text(v); sec = self.sections(s); out = "\n".join(s); at = (name, mode); status, info = sec["STATUS"], sec["INFO"]
                 self.assertEqual(list(sec), ["STATUS", "RECENT MINERS", "LOG", "INFO"]); self.assertIn("── STATUS  this run ─", out); self.assertTrue(status[0].startswith("● "), at)
-                alive = name in self.LIVE; self.assertEqual((status[0] == "● LIVE  pid ok", out.count("LIVE"), out.count("pid ok")), (alive, int(alive), int(alive)), at)
+                alive = name in self.LIVE; self.assertEqual((status[0].startswith("● LIVE  pid ok"), out.count("LIVE"), out.count("pid ok")), (alive, int(alive), int(alive)), at)
                 if name in says: self.assertEqual(sum(says[name] in l for l in status), 1, at); self.assertEqual(out.count(says[name]), 1, at)
                 if name in ("wallet", "pool", "fee"): self.assertEqual(out.count(self.STATES[name][1].split(" (1:24)")[0]), 1, at); self.assertFalse(any("waiting 120 s" in l for l in status), at)     # the table says it
                 self.assertEqual(any(l.startswith("• last event ") for l in status), name != "capped", at); self.assertTrue(all(re.match(r"[●•] ", l) for l in status), at)
-                want = ["• SETTLED MAX is the offer minimum, not a receipt", "• CAP counts failed and held lines"]
-                if alive and name != "dry": want += ["• FEE waits while the multiplier is above 50x", "• one step: open + serve + settle; no progress until the CLI exits", "• a line in session stays HELD until resolve"]
-                self.assertEqual(info, want, at); self.assertEqual(out.count("no progress until the CLI exits"), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), {"dry": 0, "starting": 1}.get(name, 1 + alive), at)
+                want = ["• " + x for x in v["insights"]] + ["• SETTLED MAX adds the offer minimums. It is not the bill.", "• CAP counts failed and held lines. A refusal does not."]
+                if alive and name != "dry": want += ["• FEE waits while the multiplier is above 50x.", "• One step: open, serve, settle. No progress shows until the CLI exits.", "• Stopping a session leaves that line HELD until you resolve it."]
+                self.assertEqual(info, want, at); self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", out)), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), {"dry": 0, "starting": 1}.get(name, 1 + alive), at)
         done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", stop_reason="end of the job file", cap=2, tries=3, updated_ts=190)))
         self.assertEqual("\n".join(self.text(done)).count(self.f.clock(190)), 1)                       # DONE has the time of the last event
         for w, h in ((112, 30), (79, 39), (79, 23)):                                                  # without INFO the sentence says it, if it fits whole
             s = "\n".join(self.text(self.session(), w, h)); self.assertNotIn("── INFO", s); self.assertEqual(s.count("no progress until the CLI exits"), 1)
         for w, sep in ((132, r"  ·  "), (112, r"\n• ")):
             self.assertRegex("\n".join(self.text(self.state("capped"), w)), rf"(?m)^• HELD: line-3: a new run skips these lines until you resolve them{sep}up to 1.0 FLOP at risk: check the wallet's channels$")
+    def ledger(self, *sessions, **st):
+        """view() of a run with the lines l1 to l9 and these sessions: (line, state, minutes or None for no end time, detail). `st` changes run_status, or `live`."""
+        at, atts = 10000, []
+        for line, state, took, *detail in sessions:
+            atts.append(dict(line=line, state=state, ts=at, end_ts=None if took is None else at + round(took * 60), detail=detail[0] if detail else state)); at += 5000       # long waits in between
+        rs = dict(dict(phase="reading_offers", note="reading signed offers", pid=os.getpid(), started_ts=1, updated_ts=at, line="l9", cap=99, tries=3, model="m", lines=json.dumps([{"id": f"l{i}", "guard": None} for i in range(1, 10)])), **st)
+        live = rs.pop("live", "LIVE"); return self.f.view(dict(self.snap(atts, rs, live=live), now=at))
+    def says(self, what, *sessions, **st): return [x for x in self.ledger(*sessions, **st)["insights"] if what in x]
+    def test_info_names_the_cause_that_comes_back(self):
+        late, boom = "miner acknowledgement timed out", "boom at /Users/someone/wallet.json"; fails = lambda *ds: [("l1", "failed", 1, d) for d in ds]; says = lambda *ds, **k: self.says("failures", *fails(*ds), **k)
+        for ds, want in (((), []), ((late,), []), ((late, boom), []), ((boom, boom, boom), []), ((late, "RPC unreachable"), []), ((late, late), ["2 of 2 failures: miner timed out."]),
+                         ((late, boom, "turn 2 timed out after 90000ms", late), ["3 of 4 failures: miner timed out."]), ((late, late, "RPC unreachable", "RPC unreachable: timed out"), ["2 of 4 failures: chain node not reachable."])):      # a tie: the later one
+            self.assertEqual(says(*ds), want, ds); self.assertEqual(says(*ds, live="DONE"), want); self.assertEqual(says(*ds, dry_run=1), want)
+        self.assertEqual(self.says("failures", ("l1", "failed", 1, late), ("l2", "unknown", 1, late), ("l3", "noffer", 1, late), ("l4", "noffer", 1, late)), [])            # held is not failed, and neither is refused
+        for detail, want in (("invalid Polkadot keystore or incorrect password", "wallet password not accepted"), ("keystore password environment variable is unset: X", "wallet password not accepted"), ("Insufficient asset or fee balance", "wallet balance too low"),
+                             ("insufficient free balance: 0 FLOP; live minimum is 1 FLOP", "wallet balance too low"), ("RPC unreachable: connection to wss://x.example timed out after 9 s", "chain node not reachable"), ("CLI still running after 1800 s (stopped): check", "time limit reached"),
+                             ("session inference deadline exceeded", "miner timed out"), ("computeChannel.MinerCapacityFullyReserved: D-1", "miner had no room"), ("fetch failed", "connection failed"), ("The operation was aborted due to timeout", "timed out"), ("boom", None), ("", None), (None, None)):
+            self.assertEqual(self.f.cause(detail), want, detail)
+    def test_info_says_how_long_settled_sessions_took(self):
+        paid = lambda *ts: [(f"l{i}", "settled", t) for i, t in enumerate(ts, 1)]
+        for ts, want in (((), []), ((4,), []), ((4, 11), []), ((4, 11, 3), ["Settled in 4 min typical, 11 min slowest (3 sessions)."]), ((4, 11, 3, .5), ["Settled in 4 min typical, 11 min slowest (4 sessions)."]), ((.5, .75, .8), ["Settled in 45 s typical, 48 s slowest (3 sessions)."]),
+                         ((4, 11, None), []), ((4, 11, 3, None), ["Settled in 4 min typical, 11 min slowest (3 sessions)."])): self.assertEqual(self.says("Settled in", *paid(*ts)), want, ts); self.assertEqual(self.says("Settled in", *paid(*ts), live="DONE"), want, ts)
+        self.assertEqual(self.says("Settled in", *paid(4, 11), ("l3", "settled", 30, "CLI still running after 1800 s (stopped)"), ("l4", "failed", 1), ("l5", "unknown", 1)), [])      # settled by hand: the time is the time limit
+        self.assertEqual([self.f.span(s) for s in (0, 1, 59, 59.5, 89, 90, 3600, 5399, 5400, 9000)], ["1 s", "1 s", "59 s", "1 min", "1 min", "2 min", "60 min", "90 min", "1.5 h", "2.5 h"])
+    def test_info_says_how_much_time_is_left(self):
+        paid = [(f"l{i}", "settled", 4) for i in (1, 2, 3)]; left = lambda *xs, **st: self.says(" left for ", *xs, **st)
+        for n in (0, 1, 2): self.assertEqual(left(*paid[:n], line="l4"), [])
+        self.assertEqual(left(*paid, line="l4"), ["About 25 min left for 6 lines, at the pace of the last 3."])                      # 24; the 80 minutes between the sessions are waits
+        self.assertEqual(left(*paid, line="l3", phase="between"), left(*paid, line="l4")); self.assertEqual(left(*paid, line="l9"), ["About 4 min left for 1 line, at the pace of the last 3."])
+        self.assertEqual(left(*paid, ("l4", "opening", None), line="l4", phase="in_session"), left(*paid, line="l4"))                 # the one in session is not over
+        self.assertEqual(left(*paid, ("l4", "failed", 1), ("l4", "failed", 1), ("l4", "opening", None), line="l4", phase="in_session"), left(*paid, line="l4"))             # nor on its last try
+        slow = [("l1", "failed", 20), ("l1", "noffer", 1), *paid[:2], ("l3", "failed", 5), ("l3", "failed", 5), ("l3", "failed", 5)]; self.assertEqual(left(*slow, line="l9"), ["About 15 min left for 1 line, at the pace of the last 3."])        # 44 / 3: failed tries and refused opens take time too
+        self.assertEqual(left(*paid[:2], ("l3", "failed", 5), line="l9"), []); self.assertEqual(left(*paid[:2], ("l3", "unknown", 4), line="l9"), ["About 4 min left for 1 line, at the pace of the last 3."])      # failed once is not over; held is
+        self.assertEqual(left(*[(f"old{i}", "settled", 60) for i in range(5)], *[(f"new{i}", "settled", 2) for i in range(10)], line="l8"), ["About 4 min left for 2 lines, at the pace of the last 10."])
+        self.assertEqual(left(*paid, line="l1", lines=json.dumps([{"id": "l1"}, {"id": "big", "guard": "too big"}, {"id": "l7"}])), ["About 4 min left for 1 line, at the pace of the last 3."])
+        for cap, want in ((9, "25 min left for 6 lines"), (5, "8 min left for 2 of 6 lines (CAP)"), (4, "4 min left for 1 of 6 lines (CAP)"), (None, "25 min left for 6 lines")): self.assertEqual(left(*paid, line="l4", cap=cap), [f"About {want}, at the pace of the last 3."])
+        self.assertEqual(left(*paid, line="l4", cap=3), []); self.assertEqual(left(*paid, ("l4", "opening", None), line="l4", phase="in_session", cap=4), ["About 4 min left for 1 of 6 lines (CAP), at the pace of the last 3."])
+        for st in (dict(live="DONE"), dict(live="STALE"), dict(live=None), dict(dry_run=1), dict(line="l3", lines='[{"id": "l1"}, {"id": "l3"}]')): self.assertEqual(left(*paid, **dict(dict(line="l4"), **st)), [], st)       # over, a dry run, nothing left
+        self.assertEqual(left(*[(f"l{i}", "settled", 50) for i in (1, 2, 3)], line="l4"), ["About 5 h left for 6 lines, at the pace of the last 3."]); self.assertEqual(left(*[(f"l{i}", "settled", .01) for i in (1, 2, 3)], line="l9"), ["About 1 min left for 1 line, at the pace of the last 3."])
+        self.assertEqual(left(*[(f"l{i}", "settled", None) for i in (1, 2, 3)], line="l4"), [])                                       # a ledger without end times
+    def test_the_insights_come_first_in_info_and_go_last(self):
+        xs = [(f"l{i}", "settled", 4) for i in (1, 2, 3)] + [("l4", "failed", 1, "miner acknowledgement timed out")] * 2; v = self.ledger(*xs, line="l4", max_fee=50)
+        want = ["• 2 of 2 failures: miner timed out.", "• Settled in 4 min typical, 4 min slowest (3 sessions).", "• About 25 min left for 6 lines, at the pace of the last 3."]; info = lambda s: self.sections(s).get("INFO", [])
+        self.assertEqual(info(self.text(v))[:4], want + ["• SETTLED MAX adds the offer minimums. It is not the bill."]); self.assertEqual(len(info(self.text(v))), 8); seen = [len(info(self.text(v, 112, h))) for h in range(60, 15, -1)]
+        self.assertEqual(sorted(set(seen)), [0, 3, 8]); self.assertEqual(seen, sorted(seen, reverse=True)); old = self.ledger(*[(l, s, None, *d) for l, s, _, *d in xs[:3]]); self.assertEqual(old["insights"], [])       # a short terminal drops the fixed notes first
+        for h in range(16, 60): self.assertTrue({len(self.text(x, 112, h)) <= h for x in (v, old)} == {True}); self.assertNotIn("INFO", " ".join(self.text(old, 112, h)) if len(info(self.text(old, 112, h))) == 0 else "")
+        for h in (*range(16, 62), None): self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", "\n".join(self.text(self.long_run(4, 8), 112, h)))), 1, h)        # said in STATUS when the notes are gone
+    def test_status_is_one_line_if_it_fits(self):
+        ended = lambda w, **k: self.sections(self.text(self.f.view(self.snap([], dict(dict(phase="stopped", stop_reason="interrupted (Ctrl-C)", cap=2, tries=3, updated_ts=190, lines='[{"id": "a"}]'), **k))), w))["STATUS"]; t = self.f.clock(190)
+        self.assertEqual(ended(112), [f"● DONE: interrupted (Ctrl-C) {t}  ·  0 of 1 lines finished  ·  1 queued"]); self.assertEqual(ended(60), [f"● DONE: interrupted (Ctrl-C) ({t})", "• 0 of 1 runnable lines finished  ·  1 queued"])
+        n = len(ended(112)[0]); self.assertEqual((len(ended(80)), n), (1, 76)); self.assertEqual((len(ended(n)), len(ended(n - 1))), (1, 2))
+        self.assertEqual(self.sections(self.text(self.long_run(4, 8)))["STATUS"], ["● LIVE  pid ok  ·  3 of 8 lines finished  ·  3 settled, 1 in session, 4 queued", f"• last event {self.f.clock(9000)}", "• job-4 in session on 5MinerAb: 2:12 of 30:00"])
+        held = self.sections(self.text(self.ledger(("l1", "unknown", 1), phase="stopped", stop_reason="end of the job file", live="DONE")))["STATUS"]; self.assertEqual((len(held), held[1][:13], held[0][-8:]), (3, "• HELD: l1: a", "8 queued"))
+        for name in self.STATES: self.assertEqual(sum("lines finished" in l for l in self.text(self.state(name), 200)), 1, name)
+        for lines in (2, 3, 12, 60, 101):                                   # the same number of rows from the first line to the last, at every width
+            vs = [f(at, lines) for at in sorted({1, 2, 3, 9, 10, 11, lines // 2, lines - 1, lines}) if 1 <= at <= lines for f in (self.before, self.long_run)]
+            for w in range(40, 133): self.assertEqual(len({len(self.sections(self.text(v, w))["STATUS"]) for v in vs}), 1, (lines, w))
+    def before(self, at, lines):
+        """long_run() just before the session with line `at` opens."""
+        ids = [f"job-{i}" for i in range(1, lines + 1)]; st = dict(phase="reading_offers", note="reading signed offers", pid=os.getpid(), started_ts=1, updated_ts=9000, line=f"job-{at}", miner=None, cap=99, tries=3, pool=9, fee=1, max_fee=50, duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": x} for x in ids]))
+        return self.f.view(dict(self.snap([dict(line=x, ts=1000 + i * 10, end_ts=1005 + i * 10) for i, x in enumerate(ids[:at - 1], 1)], st, live="LIVE"), now=9132), "live")
     def test_every_state_fits_the_terminal(self):
         for name, (_, _, title) in self.STATES.items():
             for mode, lines in (("live", 1), ("live", 8), ("watch", 60)):
@@ -899,18 +961,22 @@ class V(unittest.TestCase):
         v = self.long_run(3, 8, "done"); v["rows"][-1]["state"] = "HELD"; long = self.long_run(30, 60, "done"); next(r for r in long["rows"] if r["line"] == "job-9")["state"] = "HELD"
         self.assertIn("■ HELD", "\n".join(self.text(long, 112, 39)))                                        # or what needs a look
     def test_panels_keep_their_place_between_sessions(self):
+        def upto(s):                                                           # all above INFO, the last panel: it gets a line when the third job line is over
+            s = s[:next((i for i, l in enumerate(s) if l.startswith("── INFO") or i > 1 and set(l) == {"─"}), len(s))]
+            while not s[-1]: s = s[:-1]
+            return s
         frame = lambda s: [(i, l[:1]) for i, l in enumerate(s) if l[:1] in tuple("╭╰├") or l.startswith("──")]; heads = lambda s: [(i, l) for i, l in enumerate(s) if "MINER  " in l and "LINE" in l]
         for w in (60, 80, 100, 112, 200):
             for h in (*range(16, 64, 4 if w == 80 else 7), 24, 33, None):
                 for lines in (6, 8, 60):
                     a = self.text(self.state("session", lines=lines), w, h)
                     for name in ("between", "offers"):
-                        b = self.text(self.state(name, lines=lines), w, h); self.assertEqual((len(a), frame(a), heads(a)), (len(b), frame(b), heads(b)), (name, lines, w, h))
+                        b = self.text(self.state(name, lines=lines), w, h); self.assertEqual((len(upto(a)), frame(upto(a)), heads(a)), (len(upto(b)), frame(upto(b)), heads(b)), (name, lines, w, h))
                     for name in ("wallet", "pool", "fee"):             # the table has the sentence, so STATUS has a row less
                         b = self.text(self.state(name, lines=lines), w, h); n = len(a) - len(b); self.assertIn(n, (0, 1), (name, lines, w, h)); k = next(i for i, l in enumerate(a) if l[:1] == "╰") + 1; self.assertEqual((frame(a[:k + 4]), heads(a)), (frame(b[:k + 4]), heads(b)), (name, lines, w, h))
                 for at in (1, 2, 30, 59, 60):                          # (after the first sessions LOG still gets longer)
                     a, b = (self.text(self.long_run(at, 60, name), w, h) for name in ("session", "between")); k = next((i for i, l in enumerate(a) if l.startswith("── LOG")), len(a)) + 1 if at < 3 else None
-                    self.assertEqual(frame(a[:k]), frame(b[:k]), (at, w, h))
+                    self.assertEqual(frame(upto(a[:k])), frame(upto(b[:k])), (at, w, h))
     def test_the_line_in_session_is_expanded_in_the_table(self):
         row = lambda w, v=None: next(l for l in self.text(v or self.session(), w) if "└ " in l).strip("│ ")
         for w, n in ((132, 20), (112, 10), (102, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   EXPLORER –      TIME USED: ■( [■□]){{{n - 1}}} +┘$")
@@ -1096,7 +1162,7 @@ class V(unittest.TestCase):
                         blank = {l.split()[1]: next(k for k in range(9) if s[i - k - 1]) for i, l in enumerate(s) if l.startswith("── ")} | {"table": next(k for k in range(9) if s[next(i for i, l in enumerate(s) if l[:1] == "╭") - k - 1])}
                         self.assertEqual(blank, {"table": 2, "STATUS": 2, "RECENT": 2, "LOG": 3, "INFO": 2}, at)                 # two, and one more above LOG
                     high = self.text(v := self.state(name, mode), w, 200); i = log(high); h = next(h for h in range(len(high), 200) if self.text(v, w, h) == high)
-                    self.assertLessEqual(h - len(high), 5 - min(5, max(1, len(v["log"]))) + (name in ("wallet", "pool", "fee")), at)            # at most the rows that a longer LOG or STATUS would need
+                    self.assertLessEqual(h - len(high), 5 - min(5, max(1, len(v["log"]))) + (name in ("wallet", "pool", "fee")) + (3 - len(v["insights"])) * (name in self.LIVE and name != "dry"), at)      # at most the rows that a longer LOG, STATUS or INFO would need
                     self.assertEqual(self.text(v, w, h - 1), high[:i - 1] + high[i:], at)                                                       # one row less: that line goes, and nothing else
     def test_recent_miners_line_up(self):
         """The counts and the states start in the same columns on every row, in every state and at every width. What doesn't fit goes, pair by pair."""
@@ -1177,8 +1243,8 @@ class V(unittest.TestCase):
                   duration=1200, model="qwen/qwen3-14b", lines=json.dumps([{"id": "a", "guard": None}, {"id": "[bold]b", "guard": None}]))
         v = self.f.view(self.snap([dict(line="a", state="opening", end_ts=None, completion_tokens=None)], st, live="LIVE"), "watch")
         c = Console(file=io.StringIO(), width=113, color_system=None); c.print(floponce_ui.render(self.f.screen(v, 112))); out = c.file.getvalue()
-        for label in ("READ-ONLY: SPENDS NOTHING", "LIVE  pid ok", "a in session on 5MinerAb", "no progress until the CLI exits", "not settled yet",
-                      "SETTLED MAX is the offer minimum, not a receipt", "one session at a time, not parallel lanes", "[bold]b", " q  quit", "└ OPENED "):
+        for label in ("READ-ONLY: SPENDS NOTHING", "LIVE  pid ok", "a in session on 5MinerAb", "One step: open, serve, settle. No progress shows until the CLI exits.", "not settled yet",
+                      "SETTLED MAX adds the offer minimums. It is not the bill.", "one session at a time, not parallel lanes", "[bold]b", " q  quit", "└ OPENED "):
             self.assertIn(label, out)
 
 if __name__ == "__main__":
