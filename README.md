@@ -137,11 +137,18 @@ Add `--pick fast` to a run, and the ones that settled fast are picked more often
 `start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only
 reads the ledger and never spends.
 
-<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal during a run. At the top: the FLOPONCE logo two rows high, a PAID RUN badge and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines: hello-1 and hello-4 settled with the note reply accepted; hello-2 settled with the note paid, but no reply received; hello-3 HELD with the note miner gave up; claim the escrow back; hello-5 in session for 2:12 of 30:00, with a link to the block explorer; hello-6 to hello-8 queued. Below: STATUS says LIVE, 4 of 8 lines finished; then RECENT MINERS, LOG and INFO." width="100%"></p>
+<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal during a run. At the top: the FLOPONCE logo two rows high, a PAID RUN badge and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines: hello-1 and hello-4 settled with the note reply accepted; hello-2 paid, with the note paid, but no reply received; hello-3 HELD with the note miner gave up; claim the escrow back; hello-5 in session for 2:12 of 30:00, with a link to the block explorer; hello-6 to hello-8 queued. Below: STATUS says LIVE, 4 of 8 lines finished; then RECENT MINERS, LOG and INFO." width="100%"></p>
 
-This is a paid run at its fifth line, with made-up data. Three lines settled, one of them without a reply. One miner gave up:
+This is a paid run at its fifth line, with made-up data. Two lines settled, and one was paid without a reply. One miner gave up:
 floponce moved on after three minutes, and that line is HELD until the chain shows how it ended. `watch` shows
 `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
+
+When the chain shows how a held line ended, that line moves on by itself:
+
+<p align="center"><img src="assets/floponce-held-lines.png" alt="The live view in a later run. The table lists six lines: summary settled with the note reply accepted; rewrite paid, in cyan, with the note paid, but no reply received; translation refunded, in grey, with the note escrow is back; a new run tries again; questions HELD, in orange, with the note miner gave up; claim the escrow back; digest in session for 2:12 of 30:00; outline queued. STATUS says LIVE, 3 of 6 lines finished, 1 held line with up to 0.9 FLOP at risk. The LOG shows when the chain said so: translation refunded at 12:06:40, rewrite paid at 12:03:20." width="100%"></p>
+
+`paid` is done, `refunded` runs again in the next run, and `HELD` still waits ([what each one means](#before-you-spend)). This
+picture has made-up data too.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
 [Colours, fonts and icons](docs/REFERENCE.md#colours-fonts-and-icons). The view never shows replies or wallet details, and no
