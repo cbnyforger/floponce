@@ -621,6 +621,7 @@ class Explorer(http.server.BaseHTTPRequestHandler):
         row = lambda e, final=True, ch=ch: dict(event="computeChannel." + e, observationHead="finalized" if final else "best", extrinsicHash="0xpaid", data=dict(channelId=ch))
         rows = [row("ChannelOpened"), *(row(w.rstrip("~"), not w.endswith("~")) for w in how.split("+") if w in self.WORDS for w in [self.WORDS[w]])]
         if how == "stranger": rows = [row("ChannelOpened"), row("CapacityReservationDropped", ch="0x" + "7" * 64)]
+        if how == "full": rows = [row("ChannelOpened"), row("CapacityReservationDropped")] + [row("Other")] * 48     # a page that can hide the evidence
         if how == "nothing": rows = []
         try: self.send_response(503 if how == "down" else 200); self.end_headers(); self.wfile.write(b"<html>" if how == "garbage" else json.dumps({"data": [None] if how == "odd" else rows}).encode())
         except OSError: pass
@@ -681,7 +682,7 @@ class E(unittest.TestCase):
     def test_only_a_final_drop_without_any_work_stops_the_cli(self):
         f = load_tool(); f.EXPLORER, f.CHECK, f.GRACE, f.ASK = self.url, .02, .06, 1.6
         for fates, gone in ((["drop"], True), (["open", "open", "drop"], True), (["drop", "down", "drop"], True), (["drop", "nothing", "drop", "open"], True), (["down", "drop", "open"], False), (["drop", "work+drop"], False), (["work+drop"], False), (["drop", "drop+work_"], False), (["drop", "drop+paid_"], False), (["drop", "drop+paid"], False), (["best"], False),
-                            (["drop", "open"] * 6 + ["open"], False), (["drop", "stranger"], False), (["stranger"], False), (["nothing"], False), (["down"], False), (["garbage"], False), (["odd"], False), (["drop", "down"], False), (["open"], False)):
+                            (["drop", "open"] * 6 + ["open"], False), (["drop", "stranger"], False), (["stranger"], False), (["full"], False), (["nothing"], False), (["down"], False), (["garbage"], False), (["odd"], False), (["drop", "down"], False), (["open"], False)):
             self.ex.events.clear(); self.ex.fates = fates; look = f.Lookup(self.db, 1, "5M", None); look.channel = SEEN; w = threading.Thread(target=look.watch); w.start(); w.join(.4); look.over.set(); w.join(5)
             self.assertEqual(look.gone.is_set(), gone, fates); self.assertGreaterEqual(len(self.ex.events), 3 if "down" in fates or gone and len(fates) > 1 else 2, fates)
         for fates in (["drop", "work+drop"], ["down"]):                                                          # a whole run: the CLI ends by itself, with its reply

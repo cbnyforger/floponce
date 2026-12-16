@@ -77,8 +77,8 @@ if the session ends without a clear result (not with `--no-explorer`). Two answe
   line that you `resolve` with `--settled` reads the same.
 
 **The escrow of a held line doesn't come back by itself.** If the session was never paid, the wallet that opened it can
-claim the escrow with the chain call `computeChannel.timeout`, once the channel is older than `--duration`. The chain
-counts that in blocks of one second, but a block takes longer: 1,200 blocks were about 48 minutes in December 2026. The
+claim the escrow with the chain call `computeChannel.timeout`, but not before the channel is `--duration` **blocks** old:
+1,200 blocks at the default, which took about 48 minutes in December 2026, not 20. An earlier claim is refused. The
 official CLI (0.12.1) makes this claim only for a session that it is still running at that time, and has no command for
 it. floponce can't make it. Until the claim, the miner could still settle, so wait for it before you `resolve` with
 `--retry`.

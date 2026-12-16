@@ -211,15 +211,17 @@ def channels(miner, until, offset=0):
     """A hundred channels of a miner, newest first. The request names only the miner."""
     rows = explorer(f"?limit=100&miner={urllib.parse.quote(miner, safe='')}" + (f"&offset={offset}" if offset else ""), until)
     return [x for x in rows if x.get("miner") == miner and isinstance(x.get("openedAt"), (int, float))]
+PAGE = 50                                                  # the events of one channel to ask for; the longest seen had 16
 def fate(channel):
     """What became of a channel, by its events on the chain -> ("open" | "gave up" | "paid", the transaction that paid it). An error if the
-    explorer doesn't know. Only what is final counts as paid or given up, and evidence of work, final or not, means that the miner is at it."""
-    until = time.monotonic() + ASK; rows = within(ASK, lambda: explorer(f"/{channel}/events?limit=50", until))
+    explorer doesn't know. Only what is final counts as paid or given up, and evidence of work, final or not, means that the miner is at it. A full page can
+    hide that evidence, so it never counts as given up."""
+    until = time.monotonic() + ASK; rows = within(ASK, lambda: explorer(f"/{channel}/events?limit={PAGE}", until)); full = len(rows) >= PAGE
     rows = [(x["event"].split(".")[-1], x.get("observationHead") == "finalized", x) for x in rows if x["data"].get("channelId") == channel]
     final = {e: x for e, done, x in rows if done}; seen = {e for e, *_ in rows}
     if "ChannelOpened" not in seen: raise LookupError(channel)
     if "Settled" in final: return "paid", str(final["Settled"].get("extrinsicHash") or "")
-    return "gave up" if "CapacityReservationDropped" in final and not seen & {"SessionEvidenceRegistered", "Settled"} else "open", None
+    return "gave up" if "CapacityReservationDropped" in final and not full and not seen & {"SessionEvidenceRegistered", "Settled"} else "open", None
 def paid_by(channel):
     """The transaction that paid a session whose CLI ended without saying so ("" if it has no hash), or None: not paid, or no answer."""
     for wait in (0, AGAIN):                                # the CLI can be done before the explorer has the last block
