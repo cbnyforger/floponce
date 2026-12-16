@@ -16,7 +16,7 @@ at the matching signed offer's minimum escrow. The ledger (SQLite) is written be
 can never pay a line twice: a line with a settled session is done, a line whose outcome is unknown is held until the chain shows it.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
-import argparse, atexit, collections, errno, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
+import argparse, atexit, collections, errno, fcntl, hashlib, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 
 CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
@@ -34,16 +34,30 @@ RECHECK = 300                                              # s between two looks
 ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
 FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
+ACCOUNT_KEY = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"   # System.Account, then the account
+OPEN_FEE = .012                                            # FLOP: what an open costs on the chain at a multiplier of 1x (December 2026)
 
+def storage(rpc, key):
+    """What the chain keeps under `key`; None if it has nothing there."""
+    body = json.dumps({"id": 1, "jsonrpc": "2.0", "method": "state_getStorage", "params": [key]}).encode()
+    req = urllib.request.Request(rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
+    r = json.load(urllib.request.urlopen(req, timeout=15))["result"]
+    return None if r is None else bytes.fromhex(r[2:])
 def fee_multiplier(rpc):
     """The chain's next fee multiplier (1.0 = no surcharge), or None if the RPC can't be read."""
+    try: return int.from_bytes(storage(rpc, FEE_KEY), "little") / 1e18 or None
+    except Exception: return None
+def balance(rpc, address):
+    """The FLOP that the wallet can spend, 0 if the chain doesn't know it, or None if that can't be read."""
     try:
-        body = json.dumps({"id": 1, "jsonrpc": "2.0", "method": "state_getStorage", "params": [FEE_KEY]}).encode()
-        req = urllib.request.Request(rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
-        r = json.load(urllib.request.urlopen(req, timeout=15)).get("result")
-        return int.from_bytes(bytes.fromhex(r[2:]), "little") / 1e18 or None
-    except Exception:
-        return None
+        n = 0
+        for ch in address: n = 58 * n + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(ch)
+        raw = n.to_bytes(35, "big"); who = raw[1:33]       # network, account, checksum
+        if hashlib.blake2b(b"SS58PRE" + raw[:33]).digest()[:2] != raw[33:]: return None
+        x = storage(rpc, ACCOUNT_KEY + hashlib.blake2b(who, digest_size=16).hexdigest() + who.hex())
+        if x is None: return 0
+        return max(0, int.from_bytes(x[16:32], "little") - int.from_bytes(x[48:64], "little")) / 1e18 if len(x) >= 64 else None
+    except Exception: return None
 
 def now(): return int(time.time())
 def log(*a, in_view=False):
@@ -703,6 +717,11 @@ def cmd_run(a):
                     log(f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s", in_view=True)
                     note(c, phase="waiting_fee", note=f"fee multiplier {fm:.1f}x > {a.max_fee_multiplier:g}x; waiting {a.wait} s")
                     time.sleep(a.wait); continue
+                flop = None if a.dry_run or fm is None else balance(a.rpc, own_address(a.keystore))
+                if flop is not None:                       # an open that the wallet can't pay fails on the chain, and costs its fee all the same
+                    fee = OPEN_FEE * fm; able = [i for i, o in enumerate(pool) if o["escrow"] + fee <= flop]
+                    if not able: stop(f"the wallet has {flop:.2f} FLOP; an open takes about {fee:.2f} in fees now and {min(o['escrow'] for o in pool):g} or more of escrow: stopping"); return 1
+                    pool, ws = [pool[i] for i in able], ws and [ws[i] for i in able]
                 o = pick(pool, ws); mt = int(j.get("max_tokens") or a.max_tokens)
                 if a.dry_run:
                     log(f"DRY {j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} ({len(pool)} eligible)")

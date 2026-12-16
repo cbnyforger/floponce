@@ -57,7 +57,9 @@ For each line, in order:
    for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
    `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
 4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
-   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Otherwise pick one
+   `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Leave out offers that
+   the wallet can't pay: its balance, from `--rpc`, must cover the escrow and the chain fee of an open, about 0.012 FLOP × the
+   multiplier in December 2026. If none is left, the run stops. If the balance can't be read, all stay in. Otherwise pick one
    at random (or, with `--pick fast`, by [how fast the miners settle](#how-fast-the-miners-settle-miners-and---pick-fast)),
    write the attempt to the ledger, then run the session.
 5. Record the outcome:

@@ -3,13 +3,18 @@
 Each World is one such network: a local server for the two offer indexers, the chain node and the block explorer, and a fake `npx` that behaves
 like the official CLI. It checks the wallet and the password, and it writes down every payment itself: "paid once" is counted by the payer, not
 by floponce's own ledger. No network, no wallet, nothing is paid. Run only these: python3 -m unittest discover tests -p test_e2e.py"""
-import collections, http.server, json, os, pathlib, re, resource, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import collections, hashlib, http.server, json, os, pathlib, re, resource, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, HERE)
 import test_start
 
-PW, ME = "correct horse 7351", "5WalletOfTheTest"
+def address(key):
+    """An invented account as a testnet address."""
+    raw = b"*" + key; n = int.from_bytes(raw + hashlib.blake2b(b"SS58PRE" + raw).digest()[:2], "big"); out = ""
+    while n: n, i = divmod(n, 58); out = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[i] + out
+    return out
+KEY = b"floponce test wallet: not a key!"; PW, ME = "correct horse 7351", address(KEY)
 FILES = ("start.py", "floponce.py", "floponce_ui.py", "jobs.jsonl", "my-testnet-wallet.example.json", "README.md")
 
 # The official CLI 0.12.1 as far as floponce uses it, with its own error texts. What it does is in the file `cli` of the world: a mode for every
@@ -28,7 +33,7 @@ def password():
     if not os.environ.get(o["--password-env"]): fail("keystore password environment variable is unset: " + o["--password-env"])
     return hashlib.sha256(os.environ[o["--password-env"]].encode()).hexdigest()
 if words[:2] == ["keys", "generate"]:
-    open(o["--out"], "w").write(json.dumps({"address": "5WalletOfTheTest", "encoded": password(), "type": o["--type"]})); print("saved", o["--out"]); sys.exit()
+    open(o["--out"], "w").write(json.dumps({"address": "ADDRESS", "encoded": password(), "type": o["--type"]})); print("saved", o["--out"]); sys.exit()
 try: key = json.load(open(o["--keystore"]))
 except FileNotFoundError: fail(f"ENOENT: no such file or directory, open '{o['--keystore']}'")
 if key.get("encoded") != password(): fail("invalid Polkadot keystore or incorrect password")
@@ -67,7 +72,7 @@ n = int(sys.argv[3]); print(json.dumps({"title": f"Issue {n} «é»", "body": f"
 '''
 class Net(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def do_POST(self): self.rfile.read(int(self.headers["Content-Length"])); self.do_GET()
+    def do_POST(self): self.key = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["params"][0]; self.do_GET()
     def do_GET(self):
         w = self.server.world; who = self.path.split("/")[1]; how = w.net.get(who, "ok"); w.asked[who] += 1
         if how == "slow": time.sleep(1)
@@ -80,7 +85,10 @@ class Net(http.server.BaseHTTPRequestHandler):
     def hayes(self): return {"offers": [self.offer(i) for i in range(self.server.world.offers)]}
     def flopmesh(self): return {"data": [self.offer(i) for i in range(3, self.server.world.offers + 2)]}
     def offer(self, i): return {"offer": {"miner": f"5Miner{i}", "minEscrow": str(5 * 10 ** 17 + i * 10 ** 16), "maxDuration": 3600}, "model_slug": "qwen/qwen3-14b", "endpoint": f"https://m{i}.example"}
-    def rpc(self): return {"jsonrpc": "2.0", "id": 1, "result": "0x" + int(self.server.world.fee * 10 ** 18).to_bytes(16, "little").hex()}
+    def rpc(self):
+        flop = lambda x: int(x * 10 ** 18).to_bytes(16, "little"); w = self.server.world; x = flop(w.fee)
+        if not self.key.startswith("0x3f1467a0"): assert self.key.endswith(hashlib.blake2b(KEY, digest_size=16).hexdigest() + KEY.hex()); x = None if w.flop is None else bytes(16) + flop(w.flop + 3) + flop(0) + flop(3) + bytes(16)      # 3 FLOP are frozen
+        return {"jsonrpc": "2.0", "id": 1, "result": x and "0x" + x.hex()}
     def explorer(self):
         w = self.server.world
         if self.path.endswith("?limit=1"): return {"data": [dict(openedAt=int((time.time() - w.lag) * 1000))]}            # the newest channel of the whole network
@@ -101,9 +109,9 @@ class World:
         for f in FILES: shutil.copy(os.path.join(ROOT, f), self.d)
         for f in ("examples", "docs"): shutil.copytree(os.path.join(ROOT, f), os.path.join(self.d, f), ignore=shutil.ignore_patterns("my-miners.txt", "__pycache__", "*.db*"))
         guard = 'if __name__ == "__main__":\n'; src = self.text("floponce.py"); assert src.count(guard) == 1; self.put("floponce.py", src.replace(guard, guard + SETUP))
-        for name, text in (("npx", NPX), ("gh", GH)): self.tool(name, text.replace("PYTHON", sys.executable))
+        for name, text in (("npx", NPX), ("gh", GH)): self.tool(name, text.replace("PYTHON", sys.executable).replace("ADDRESS", ME))
         self.tool("python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
-        self.net, self.asked, self.fee, self.fate, self.offers, self.lag = {}, collections.Counter(), 1.5, "open", offers, 0; self.mode("ok"); self.gh("ok")
+        self.net, self.asked, self.fee, self.fate, self.offers, self.lag, self.flop = {}, collections.Counter(), 1.5, "open", offers, 0, 100; self.mode("ok"); self.gh("ok")
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Net); self.srv.daemon_threads = True; self.srv.world = self; threading.Thread(target=self.srv.serve_forever, daemon=True).start(); url = f"http://127.0.0.1:{self.srv.server_port}"
         setup = (f"DEFAULT_INDEXERS[:] = ['{url}/hayes', '{url}/flopmesh']; DEFAULT_RPC = '{url}/rpc'; EXPLORER = '{url}/explorer'; LOOK_AT, CHECK, GRACE, AGAIN, ASK, LAST_LOOK = (.05, .2, .5, 1), .2, .3, .2, 3, 4\n"
                  "if 'run' in sys.argv: sys.argv += [x for k, v in (('--gap', '0'), ('--wait', '1'), ('--max-waits', '1')) if k not in sys.argv for x in (k, v)]\n")
@@ -197,6 +205,12 @@ class E2E(unittest.TestCase):
         for mode in ("funds", "fees1010"):
             w = self.world(); w.mode(mode); rc, out, err = w.sh(RUN); self.assertEqual(len(w.read("calls")), 1, out); self.assertIn("wallet", out); self.assertEqual(rc, 1); self.assertEqual(w.states(), [("line-1", "failed")])
             w.mode("ok"); self.assertEqual(w.sh(RUN)[0], 0); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])
+    def test_an_open_that_the_wallet_cant_pay_is_never_tried(self):
+        for flop, fee, says in ((1, 45, "the wallet has 1.00 FLOP; an open takes about 0.54 in fees now and 0.5 or more of escrow"), (None, 1, "the wallet has 0.00 FLOP"), (0.4, 1, "0.40 FLOP")):
+            w = self.world(); w.flop, w.fee = flop, fee; rc, out, err = w.sh(RUN); self.assertEqual((rc, w.read("calls"), w.states()), (1, [], []), out); self.assertIn(says, out)
+            w.flop = 50; self.assertEqual(w.sh(RUN)[0], 0); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])
+        for pick in ("random", "fast"):                                                     # only one offer fits: 0.5 and its fee, not 0.6
+            w = self.world(jobs=1); w.flop, w.fee = 0.65, 10; rc, out, err = w.sh(f"{RUN} --pick {pick}"); self.assertEqual((rc, [x["miner"] for x in w.read("paid")]), (0, ["5Miner0"]), out)
     def test_the_dry_run_says_what_the_fees_would_do(self):
         w = self.world(); rc, out, err = w.sh(RUN + " --dry-run"); self.assertIn("1.5x", out.splitlines()[-1]); self.assertNotIn("wait", out.splitlines()[-1])
         w.fee = 99.9; rc, out, err = w.sh(RUN + " --dry-run"); self.assertIn("99.9x", out.splitlines()[-1]); self.assertIn("A run waits while it is above 50x", out.splitlines()[-1]); self.assertEqual(rc, 0)

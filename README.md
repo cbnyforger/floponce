@@ -106,7 +106,8 @@ again when the multiplier is lower; `python3 start.py --dry-run` shows it, free.
 In mid-December 2026 the multiplier was above 50x most of the time
 ([#3749](https://github.com/flop-labs/network/issues/3749)). Just under 50x, an open cost more than 0.5 FLOP in fees, also when it
 failed because the wallet held too little ([#3753](https://github.com/flop-labs/network/issues/3753)). So 1 FLOP may not be enough
-for a first session. If the CLI says that the wallet can't pay, floponce stops the whole run instead of trying the next miner.
+for a first session. Before each open, floponce compares the wallet's balance with the escrow and an estimate of this fee. If no
+offer fits, it stops, and nothing is opened or charged.
 
 ## Before you spend
 
