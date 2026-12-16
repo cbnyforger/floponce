@@ -332,6 +332,12 @@ class T(unittest.TestCase):
         note = "floponce: --live needs a terminal; running without the live view\n"       # one line on stderr; stdout as before
         self.assertEqual(self.transcript(extra=("--live",), drop=note), Path(GOLDEN).read_text())
         self.assertEqual(self.run_tool("ok", "--live").stderr, note)
+    @unittest.skipUnless(HAVE_RICH, "rich is not installed (optional)")
+    def test_the_tall_name_needs_colour_and_unicode(self):
+        self.one_line(); self.run_tool("ok"); env = {k: x for k, x in os.environ.items() if k != "NO_COLOR"}
+        for more, args, tall in (({}, (), True), ({"NO_COLOR": "1"}, (), False), ({}, ("--plain",), False)):
+            rc, out = on_pty([sys.executable, TOOL, "--db", self.db, "watch", *args], b"q", env=dict(env, PYTHONIOENCODING="utf-8", **more)); self.assertEqual(rc, 0, out)
+            self.assertEqual(("█▄▄ █▄█ █▀▀ █▄█ █ ▀█" in out, bool(re.search(r"floponce +READ-ONLY", out))), (tall, not tall), (more, args))
     def live_run(self, mode, *extra, keys=b"", when=None):
         return on_pty([sys.executable, TOOL, "--db", self.db, "run", self.jobs, "--keystore", "k.json", "--cli", self.cli, "--indexer", self.ix,
                        "--rpc", "http://127.0.0.1:9", "--gap", "0", "--live", *extra], keys, env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log), when=when)
@@ -1391,6 +1397,30 @@ class V(unittest.TestCase):
         if HAVE_RICH:
             sys.path.insert(0, os.path.dirname(TOOL)); import floponce_ui
             for style, _ in floponce_ui.STYLE.values(): self.assertEqual(style[f.LOGO_O.upper()].split()[-1], style[f.BORDER]); self.assertTrue(style["warn"].endswith(" on " + style["amber"]))     # the orange of the badge
+    def test_the_name_is_two_rows_high_where_a_row_is_free(self):
+        f = self.f; text = lambda s: ["".join(t for t, _ in ps) for ps in s]; seen = set(); words = lambda s: [ps for ps in s if re.search(r"\w|─", "".join(t for t, _ in ps))]
+        self.assertEqual(text([[(t, "") for t in r] for r in f.LOGO]), ["█▀▀ █   █▀█ █▀█ █▀█ █▄ █ █▀▀ █▀▀", "█▀  █▄▄ █▄█ █▀▀ █▄█ █ ▀█ █▄▄ ██▄"])
+        for name in self.STATES:
+            for mode in ("live", "watch"):
+                for lines in (1, 8, 60):
+                    v = self.state(name, mode, lines)
+                    for w in (40, 60, 79, 112, 200):
+                        whole = len(f.screen(v, w))
+                        for h in (None, 16, 30, 37, 45, 60, 120):
+                            at = (name, mode, lines, w, h); one, s = f.screen(v, w, h), f.screen(v, w, h, tall=True); W = max(map(len, text(one))); tall = s[0][0][0].startswith("█"); seen.add(tall)
+                            fits = 32 + 3 + len(v["badge"][0]) + 2 + len("◷ " + v["clock"]) < W
+                            if not tall:                                # too narrow, or no row to spare: exactly the screen as before
+                                self.assertEqual(s, one, at); self.assertFalse(fits and (h is None or h > whole + 12), at); continue
+                            self.assertTrue(fits, at); self.assertEqual(words(s[2:]), words(one[1:]), at); self.assertLessEqual(len(s), min(h or 999, len(one) + 1), at)      # one row more, and at most empty ones go for it
+                            if h: self.assertNotIn("more line", "\n".join(text(s)), at)
+                            self.assertEqual([t for ps in s[:2] for t, st in ps if st == f.BORDER], ["█▀█"] * 2 + ["█▄█"] * 2, at)         # both o's, in the colour of the borders
+                            self.assertEqual({st for ps in s[:2] for t, st in ps if set(t) & set("█▀▄")}, {"white", f.BORDER}, at)
+                            self.assertEqual(s[1][len(f.LOGO[1]):], one[0][5:7] + [(one[0][7][0][24:], "")] + one[0][8:], at); self.assertEqual(len(text(s)[1]), W, at)   # the badge and the clock: text, on its lower row
+        self.assertEqual(seen, {True, False}); v = self.state("session"); self.assertEqual(f.screen(v, 112, art=False, tall=True), f.screen(v, 112, art=False))
+        v = self.state("finished"); whole = f.screen(v, 112); h = len(whole); s = f.screen(v, 112, h, tall=True)       # just high enough for the screen with one row: an empty row above LOG goes
+        self.assertEqual(f.screen(v, 112, h), whole); self.assertTrue(s[0][0][0].startswith("█")); self.assertEqual((len(s), words(s[2:])), (h, words(whole[1:])))
+        for lines in (1, 8, 20):                                        # a session that starts, ends or waits doesn't change it
+            for h in range(16, 90, 3): self.assertEqual(len({f.screen(self.state(name, lines=lines), 112, h, tall=True)[0][0][0] for name in ("session", "between", "offers", "wallet", "fee", "pool")}), 1, (lines, h))
     def test_the_empty_lines_between_the_panels(self):
         log = lambda s: next((i for i, l in enumerate(s) if l.startswith("── LOG")), None)
         for name in self.STATES:

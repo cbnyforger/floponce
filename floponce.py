@@ -953,16 +953,21 @@ def doing(v):
     return {"b": "DONE", "AMBER": "STALE", "amber": "WAITING", "grey": "NO RUN STATUS"}.get(st) or \
            ("DRY RUN" if v["badge"][0].startswith("DRY RUN") else "STARTING" if text == "starting" or not v["miners"] else "BETWEEN SESSIONS")
 
+# The name two rows high, in half blocks: plain characters that every terminal draws. Every second piece is an o.
+LOGO = (("█▀▀ █   ", "█▀█", " █▀█ ", "█▀█", " █▄ █ █▀▀ █▀▀"),
+        ("█▀  █▄▄ ", "█▄█", " █▀▀ ", "█▄█", " █ ▀█ █▄▄ ██▄"))
 # What a short terminal gives up, in this order. A step is taken only if fewer than LINES_KEPT of the job's lines would fit before it.
 GIVES = ("second row above LOG", "wide spacing", "table spacing", "notes", "INFO", "a row per miner", "RECENT MINERS", "long LOG", "LOG", "last rule",
          "connector", "first rule", "facts", "counts", "STATUS rule", "spacing", "labels", "figures")
 LINES_KEPT = (8,) * 7 + (6, 6, 5, 5, 4, 4, 4) + (3,) * 5
-def screen(v, width, height=None, art=True, links=False):
+def screen(v, width, height=None, art=True, links=False, tall=False):
     """The view as lines of (text, style) pieces: one layout for every state, 112 columns wide or narrower. The table has the lines in the
     order of the job file. The one in session, or the one that waits, is expanded: a tinted block (styles ending in @run or @wait) with a
     detail line. Between sessions the table keeps the height of that block, so the panels below it stay in place. A short terminal
     goes without the things in GIVES; that line and its detail, what is HELD and what the run does now always stay.
-    links: the terminal opens links, so the session's page on the explorer is in the detail line and behind the state of a line."""
+    links: the terminal opens links, so the session's page on the explorer is in the detail line and behind the state of a line.
+    tall: the name may be two rows high (LOGO), if the badge and the clock fit next to it and a row is free.
+    At most empty rows go for it, never a line of the table or a panel."""
     W = max(40, min(width, 132)); pad = 2 if W >= 80 else 1; room = W - 2 - 2 * pad; none = [("–", "grey")]
     rows = sorted(v["rows"], key=lambda r: r["i"]); total = len(rows); title = doing(v); alive = title not in ("DONE", "STALE", "NO RUN STATUS")
     hue, tint = ("amber", "@wait") if title == "WAITING" else (BORDER, "@run"); dry = v["badge"][0].startswith("DRY RUN")
@@ -979,8 +984,14 @@ def screen(v, width, height=None, art=True, links=False):
     def value(t, st=""): return none if t == "–" else [(t, st)]
     def bullet(ps): return [("• ", "grey")] + crop(ps, W - 2)
 
-    name = [("fl", "b"), ("o", LOGO_O.upper()), ("p", "b"), ("o", LOGO_O.upper()), ("nce", "b"), ("   ", ""), (f" {v['badge'][0]} ", v["badge"][1])]
-    time_ = icon + v["clock"]; top = name + ([(" " * (W - size(name) - len(time_)), ""), (time_, "grey")] if size(name) + len(time_) < W else [])
+    time_ = icon + v["clock"]
+    def top(name):
+        ps = name + [("   ", ""), (f" {v['badge'][0]} ", v["badge"][1])]; gap = W - size(ps) - len(time_)
+        return ps + ([(" " * gap, ""), (time_, "grey")] if gap > 0 else [])
+    head = [top([("fl", "b"), ("o", LOGO_O.upper()), ("p", "b"), ("o", LOGO_O.upper()), ("nce", "b")])]; high = head
+    if tall and art:
+        high = [[(t, LOGO_O if i % 2 else "white") for i, t in enumerate(ps)] for ps in LOGO]; high[1] = top(high[1])
+        if high[1][-1][0] != time_: high = head            # too narrow
     # The figures: without their units, then with a shortened model and ledger, if the terminal is too narrow for all of it.
     figures = [[name, [(val, "AMBER" if warn else "b")], unit, w] for (name, val, unit, warn), w in zip(v["metrics"], (11, 12, 11, 6))]
     figures += [["MODEL", value(v["model"], "b"), "", 5], ["DB", value(v["db"], "b"), "", 2]]
@@ -1104,7 +1115,7 @@ def screen(v, width, height=None, art=True, links=False):
             if size(ps) <= W: break
         return ps
 
-    def above(has): return [top] + [[("─" * W, BORDER)]] * has("first rule") + [[]] * has("spacing") + (figures if has("figures") else []) + [[]] * gaps(has)
+    def above(has): return head + [[("─" * W, BORDER)]] * has("first rule") + [[]] * has("spacing") + (figures if has("figures") else []) + [[]] * gaps(has)
     def gaps(has): return has("spacing") * (1 + has("wide spacing"))
     def under(has, measure=False):
         """Everything under the table. measure: with the rows that a short LOG, a wait or a young ledger leaves out, so what is above stays in place."""
@@ -1116,15 +1127,15 @@ def screen(v, width, height=None, art=True, links=False):
         if has("INFO") and info: o += g + [rule("INFO")] + info
         if v["key"]: o += ([[], [("─" * W, BORDER)]] if has("last rule") else []) + [[], []] * has("spacing") + [footer(has("LOG"))]
         return o
-    n = min(total, 40)
+    n = min(total, 40); free = 1
     for taken in range(len(GIVES) + 1):
         has = lambda x, gone=frozenset(GIVES[:taken]): x not in gone
         block = has("connector") + 1 + (has("table spacing") and total > 1) if run is not None or alive and not dry else 0
         if not height: break
         fits = height - len(above(has)) - len(under(has, True)) - len(table(0, has, 0)) + (total > 0)       # table(0, ..) has a "more lines" row
-        n = total if total + block <= fits else fits - block - 1
-        if n >= min(total, LINES_KEPT[taken]): break
-    return [crop(ps, W) for ps in above(has) + table(max(min(1, total), n), has, block) + under(has)]
+        free = fits - total - block; n = total if free >= 0 else fits - block - 1
+        if n >= min(total, LINES_KEPT[taken]) and (free or high is head or taken > 2): break       # no row free for the tall name: an empty one (the first three of GIVES)
+    return [crop(ps, W) for ps in (high if free > 0 else head) + above(has)[1:] + table(max(min(1, total), n), has, block) + under(has)]
 
 ASCII = str.maketrans({"─": "-", "■": "#", "□": ".", "–": "-", "•": "*", "·": "|", "…": "~",
                        "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "├": "+", "┤": "+", "└": "+", "┘": "+", "●": "*"})
@@ -1283,12 +1294,12 @@ def rich_ui():
 
 def live_view(path, plain_only, mode, keys):
     """A context manager that keeps the view drawn under the prompt: Rich if available, else the stdlib Region."""
-    ui = None if plain_only else rich_ui()
+    ui = None if plain_only else rich_ui(); tall = color_ok() and "utf" in (sys.stdout.encoding or "").lower()
     def drawn(draw):
         try: s = snapshot(path); keys.seen = s["attempts"]; out = draw(view(s, mode, keys))
         except Exception: _drawn["ok"] = False; raise
         _drawn["ok"] = True; return out
-    if ui: shown = ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1, links=links_ok())), mode); keys.draw = shown.refresh; return shown
+    if ui: shown = ui.live(lambda w, h: drawn(lambda v: screen(v, w - 1, h - 1, links=links_ok(), tall=tall)), mode); keys.draw = shown.refresh; return shown
     def frame():
         w, h = shutil.get_terminal_size((100, 40))
         return drawn(lambda v: plain(v, w, h - 1, color_ok()))[:max(1, h - 1)]

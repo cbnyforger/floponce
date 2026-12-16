@@ -181,6 +181,8 @@ python3 floponce.py                            # bare, in a terminal, with an ex
   usage and exits 2, as before. It never creates a ledger.
 - With Rich installed the view is drawn by `floponce_ui.py`; `--plain` uses the built-in renderer. `NO_COLOR` and
   `TERM=dumb` are respected.
+- Rich draws the name at the top two rows high if the terminal has colour and Unicode and a row is free. Otherwise it
+  takes one row. At most empty rows make room for it, never a line of the table or a panel.
 
 Every state has the same layout, and the panels keep their place from session to session: the run's figures, the lines of the
 job, `STATUS` (what is true now), `RECENT MINERS`, `LOG`, and `INFO` (what the ledger tells, and what the figures mean).
