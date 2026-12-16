@@ -19,7 +19,7 @@ Python 3.10+, standard library only (Rich, if installed, draws a nicer live view
 import argparse, atexit, collections, errno, fcntl, hashlib, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.1")
+CLI_VERSION = os.environ.get("FLOPONCE_CLI_VERSION", "0.12.2")
 DEFAULT_INDEXERS = ["https://hayesfloptribe.com", "https://flopmesh.com"]      # public signed-offer indexers
 # G_n per token by model (FLOP gateway catalog); a session's metered compute is about (prompt + output tokens) x this.
 GN_PER_TOKEN = {"qwen3-32b": 66, "qwen3-30b-a3b": 6, "qwen3-coder-30b-a3b": 6, "qwen3-14b": 30, "qwen2.5-14b": 30,

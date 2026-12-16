@@ -63,8 +63,8 @@ You need macOS or Linux (on Windows, use WSL), Python 3.10+, Node.js 22+ and a F
 ```
 git clone https://github.com/cbnyforger/floponce && cd floponce
 read -rs FLOP_PW && export FLOP_PW     # type a password of your choice, then Enter
-npx @flop-labs/cli@0.12.1 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW
-npx @flop-labs/cli@0.12.1 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
+npx @flop-labs/cli@0.12.2 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW
+npx @flop-labs/cli@0.12.2 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
 ```
 
 The faucet's first grant is 1 FLOP, and it can refuse when it is busy or empty; then try again later. Check the fees before you

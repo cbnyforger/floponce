@@ -97,7 +97,7 @@ A run asks the explorer about a held line when it reaches that line, and every 5
 **The escrow of a held line doesn't come back by itself.** If the session was never paid, the wallet that opened it can
 claim the escrow with the chain call `computeChannel.timeout`, but not before the channel is `--duration` **blocks** old:
 1,200 blocks at the default, which took about 48 minutes in December 2026, not 20. An earlier claim is refused. The
-official CLI (0.12.1) makes this claim only for a session that it is still running at that time, and has no command for
+official CLI (0.12.2) makes this claim only for a session that it is still running at that time, and has no command for
 it. floponce can't make it. Until the claim, the miner could still settle, so wait for it before you `resolve` with
 `--retry`.
 
@@ -185,7 +185,7 @@ prompts or replies. Pick keys that change when the work should be bought again (
   release the folder. It also has to remove the file when it starts again; floponce never does. If the file is already there
   when the wait begins, the view shows that the request was made.
 
-The tool runs `npx @flop-labs/cli@0.12.1`. Set `FLOPONCE_CLI_VERSION` to pin another release.
+The tool runs `npx @flop-labs/cli@0.12.2`. Set `FLOPONCE_CLI_VERSION` to pin another release.
 
 ## The live view
 

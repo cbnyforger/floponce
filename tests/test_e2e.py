@@ -17,13 +17,13 @@ def address(key):
 KEY = b"floponce test wallet: not a key!"; PW, ME = "correct horse 7351", address(KEY)
 FILES = ("start.py", "floponce.py", "floponce_ui.py", "jobs.jsonl", "my-testnet-wallet.example.json", "README.md", "AGENTS.md", "llms.txt")
 
-# The official CLI 0.12.1 as far as floponce uses it, with its own error texts. What it does is in the file `cli` of the world: a mode for every
+# The official CLI 0.12.2 as far as floponce uses it, with its own error texts. What it does is in the file `cli` of the world: a mode for every
 # session, or one per call, the last one for all that follow.
 NPX = r'''#!PYTHON
 import hashlib, json, os, signal, sys, time
 a = sys.argv[1:]; W = os.environ["WORLD"]; say = lambda f, **k: open(os.path.join(W, f), "a").write(json.dumps(k) + "\n")
 if a[0] == "-y": a = a[1:]
-assert a.pop(0) == "@flop-labs/cli@0.12.1"
+assert a.pop(0) == "@flop-labs/cli@0.12.2"
 def fail(m, channel=None, code=1): print(json.dumps({"ok": False, "code": "SESSION_FAILED", "message": m, "channel": channel, "recovery": "no channel reported"}, indent=2), file=sys.stderr); sys.exit(code)
 o = {a[i]: a[i + 1] for i in range(len(a) - 1) if a[i].startswith("--")}; words = [x for i, x in enumerate(a) if not x.startswith("--") and (i == 0 or a[i - 1] not in o or a[i - 1] == "--json")]
 known = {"--network", "--keystore", "--password-env", "--type", "--out", "--miner", "--model", "--prompt", "--max-flop", "--max-tokens", "--max-duration", "--via", "--indexer", "--endpoint", "--json"}
@@ -127,7 +127,7 @@ class World:
     def tool(self, name, text): p = pathlib.Path(self.bin, name); p.write_text(text); p.chmod(0o755)
     def mode(self, how): pathlib.Path(self.w, "cli").write_text(how)
     def gh(self, how): pathlib.Path(self.w, "gh").write_text(how)
-    def wallet(self): assert self.sh("npx @flop-labs/cli@0.12.1 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW")[0] == 0
+    def wallet(self): assert self.sh("npx @flop-labs/cli@0.12.2 keys generate --type sr25519 --out my-testnet-wallet.json --password-env FLOP_PW")[0] == 0
     def read(self, f): p = pathlib.Path(self.w, f); return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
     def paid(self): return collections.Counter(x["prompt"] for x in self.read("paid"))
     def states(self, db="floponce.db"):
@@ -172,7 +172,7 @@ class E2E(unittest.TestCase):
     # ---------- the first hour of a new user ----------
     def test_the_quick_start_word_for_word(self):
         w = self.world(wallet=False, jobs=0); quick = w.text("README.md").split("## Quick start")[1].split("\n## ")[0]; cmds = commands(quick); w.env.pop("FLOP_PW")
-        self.assertEqual([c.split()[0] + " " + c.split()[1] for c in cmds], ["git clone", "read -rs", "npx @flop-labs/cli@0.12.1", "npx @flop-labs/cli@0.12.1", "python3 start.py", "python3 floponce.py", "python3 floponce.py"])
+        self.assertEqual([c.split()[0] + " " + c.split()[1] for c in cmds], ["git clone", "read -rs", "npx @flop-labs/cli@0.12.2", "npx @flop-labs/cli@0.12.2", "python3 start.py", "python3 floponce.py", "python3 floponce.py"])
         rc, out, err = w.sh("python3 start.py"); self.assertEqual(rc, 1); self.assertIn("There is no my-testnet-wallet.json", err)
         for c in cmds[2:4]: self.assertIn(c, err)           # start.py and the README say the same
         for c in cmds[5:7]:                                 # too early: a sentence, and no empty ledger or page
@@ -303,7 +303,7 @@ class E2E(unittest.TestCase):
         self.assertEqual(flags, set(self.GOOD) | {"--no-explorer", "--dry-run", "--live", "--plain"})                       # a new option needs a row here
         rc, out, err = w.sh("python3 floponce.py run jobs.jsonl --live --plain " + " ".join(f"{k} {v}" for k, v in self.GOOD.items() if v)); self.assertEqual(rc, 0, out + err); self.assertEqual(sorted(w.paid().values()), [1, 1, 1]); self.assertFalse(os.path.exists(w.path("wallet.lock")))
         self.assertNotIn("5Miner0", {x["miner"] for x in w.read("calls")}); url = f"http://127.0.0.1:{w.srv.server_port}"
-        rc, out, err = w.sh(RUN + f" --indexer {url}/hayes --indexer {url}/flopmesh --rpc {url}/rpc --cli 'npx -y @flop-labs/cli@0.12.1' --no-explorer"); self.assertEqual(rc, 0, out + err)
+        rc, out, err = w.sh(RUN + f" --indexer {url}/hayes --indexer {url}/flopmesh --rpc {url}/rpc --cli 'npx -y @flop-labs/cli@0.12.2' --no-explorer"); self.assertEqual(rc, 0, out + err)
         before = len(w.read("calls")); os.remove(w.path("floponce.db"))
         def bad(case): rc, out, err = w.sh(f"{RUN} {case[0]} {case[1]}"); self.assertEqual((rc, out), (2, ""), case); self.assertIn(f"argument {case[0]}: ", err)
         self.each(bad, [(k, v) for k, vs in self.BAD.items() for v in vs]); self.assertEqual(len(w.read("calls")), before); self.assertFalse(os.path.exists(w.path("floponce.db")))
