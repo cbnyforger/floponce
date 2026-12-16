@@ -1,6 +1,7 @@
 """Offline tests of start.py: a copy of the project in a temporary folder, with the fake CLI and indexer of test_floponce."""
-import fcntl, json, os, pty, re, select, shlex, shutil, signal, sqlite3, struct, subprocess, sys, tempfile, termios, threading, time, unittest
+import argparse, fcntl, json, os, pty, re, select, shlex, shutil, signal, sqlite3, struct, subprocess, sys, tempfile, termios, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.join(HERE, ".."); sys.path.insert(0, HERE)
 import test_floponce as base
@@ -176,5 +177,38 @@ class S(unittest.TestCase):
     def test_works_from_another_folder(self):
         rc, out = talk([sys.executable, os.path.join(self.d, "start.py")], [(self.MENU, b"probe\r"), (self.ASK, b"y\r")], self.t, dict(self.env, FLOP_PW=PW)); self.assertEqual(rc, 0, out)
         self.assertEqual(self.opened(), 1); self.assertTrue(os.path.exists(os.path.join(self.d, "probe.db"))); self.assertEqual(sorted(os.listdir(self.t)), ["argv", "bin", "calls", "fakecli"])
+
+class Docs(unittest.TestCase):
+    """The README lists every command and every option with its default: as the two parsers have them, in their order, and nothing else."""
+    def parser(self, main):
+        seen = []
+        def stop(ap, *a, **k): seen.append(ap); raise StopIteration
+        with mock.patch.object(argparse.ArgumentParser, "parse_args", stop), mock.patch.object(sys, "argv", ["x", "status"]), self.assertRaises(StopIteration): main()
+        return seen[0]
+    def in_the_code(self, indexers, name, ap, top=None):
+        """{"run JOBS": {"--cap": (takes a value, "`20`", choices)}} for one parser and the commands under it."""
+        either = [a for g in ap._mutually_exclusive_groups if g.required for a in g._group_actions]; options, found = {}, {}
+        for a in ap._actions:
+            if isinstance(a, argparse._SubParsersAction):
+                for cmd, sub in a.choices.items(): found |= self.in_the_code(indexers, f"{name} {cmd}", sub, ap)
+            elif not a.option_strings: name += f" [{a.dest.upper()}]" if a.nargs == "?" else f" {a.dest.upper()}"
+            elif not isinstance(a, argparse._HelpAction):
+                d = top.get_default(a.dest) if a.default is argparse.SUPPRESS else a.default
+                says = "required" if a.required or a in either else "off" if a.nargs == 0 else ", ".join(f"`{x}`" for x in indexers) if a.dest == "indexer" else "none" if d is None else f"`{d:g}`" if isinstance(d, (int, float)) else f"`{d}`"
+                options[a.option_strings[0]] = (a.nargs != 0, says, tuple(a.choices or ()))
+        return {name: options} | found
+    def test_the_readme_lists_every_command_and_option(self):
+        with mock.patch.object(sys, "path", [str(ROOT), *sys.path]): import floponce, start
+        code = self.in_the_code(floponce.DEFAULT_INDEXERS, "start.py", self.parser(start.main)) | self.in_the_code(floponce.DEFAULT_INDEXERS, "floponce.py", self.parser(floponce.main))
+        text = Path(ROOT, "README.md").read_text().split("## Commands and options\n")[1].split("\n## ")[0]; table, lists = text.split("<details>"); docs, at = {}, None
+        self.assertEqual(sorted(re.findall(r"(?m)^\| `([^`]+)` \| .+\. \|$", table)), sorted(set(code) - {"floponce.py"}))
+        for l in lists.splitlines():
+            if m := re.match(r"\*\*`([^`]+)`\*\*", l): at = docs.setdefault(m[1], {})
+            elif l.startswith("| `"):
+                m = re.fullmatch(r"\| `(--[a-z-]+)( [A-Z]+)?` \| (.+?) \| ([^|]+\.) \|", l); self.assertTrue(m, l); self.assertNotIn(m[1], at, l)
+                at[m[1]] = (bool(m[2]), m[3], code[list(docs)[-1]].get(m[1], (0, 0, ()))[2]); [self.assertIn(f"`{x}`", m[4], l) for x in at[m[1]][2]]
+        self.assertEqual(sorted(docs), sorted(code))
+        for name in code: self.assertEqual(list(docs[name].items()), list(code[name].items()), name)
+        self.assertGreater(sum(map(len, code.values())), 50)
 
 if __name__ == "__main__": unittest.main()

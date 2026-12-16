@@ -139,6 +139,124 @@ For this look, run `pip install rich`. Without it, the same view is plain text. 
 channel ids, so a screenshot is safe to share. The ids are inside its links to the block explorer, so a copy of the
 terminal's raw output can carry them.
 
+## Commands and options
+
+| Command | What it does |
+|---|---|
+| `start.py [JOBS]` | Shows a dry run of a job file, asks, then runs it in the live view. |
+| `floponce.py run JOBS` | Runs the lines of a job file, one paid session at a time, with your own limits. |
+| `floponce.py miners` | Lists how fast the miners on offer settled lately. Free. |
+| `floponce.py watch` | Shows the live view of a ledger. It only reads. |
+| `floponce.py status` | Prints the totals of a ledger and its held lines. |
+| `floponce.py resolve LINE` | Says what happened to a held line: paid, or not. |
+| `floponce.py render` | Writes the replies to a Markdown page. |
+| `floponce.py export` | Writes the whole ledger to a JSONL file, replies included. |
+
+Start each with `python3`. `--help` works after any of them. In a terminal, `floponce.py` without a command
+shows the live view, if there is a ledger.
+
+<details>
+<summary><b>Every option, with its default</b></summary>
+
+The [reference](docs/REFERENCE.md) explains what a run does with them.
+
+**`floponce.py`**: goes before the command, as in `python3 floponce.py --db work.db status`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--db FILE` | `floponce.db` | The ledger: what was opened and paid. A run creates it. |
+
+**`start.py [JOBS]`**: `JOBS` is an example's name or a path. Without it you get a menu.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--dry-run` | off | Stops after the dry run. |
+
+**`floponce.py run JOBS`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--keystore FILE` | required | Your testnet wallet. |
+| `--password-env NAME` | none | The environment variable that holds the wallet's password. |
+| `--model NAME` | `qwen/qwen3-14b` | The model to buy. |
+| `--max-flop FLOP` | `2` | The most escrow for one session: offers that ask for more are left out. |
+| `--max-tokens N` | `1200` | The longest answer, for lines that don't set their own `max_tokens`. |
+| `--duration SECONDS` | `1200` | How long a session's channel may stay open. |
+| `--cap N` | `20` | The most sessions this ledger may ever open. Refused ones don't count. |
+| `--tries N` | `3` | The most sessions for one line. |
+| `--per-miner N` | `3` | The most sessions with one miner, in this ledger. |
+| `--min-pool N` | `3` | Waits while fewer offers than this fit. |
+| `--indexer URL` | `https://hayesfloptribe.com`, `https://flopmesh.com` | Where to read the offers. Repeat it for more than one. |
+| `--exclude FILE` | none | Never pays the miners in this file, one address per line. Repeat it for more files. |
+| `--pick HOW` | `random` | `random` or `fast`: with `fast`, miners that settled fast lately are picked more often. |
+| `--max-gn N` | `240000` | Skips a line that would need more compute than this, in G_n. |
+| `--ratio N` | `4` | Skips a line if its prompt is more than this many times its longest answer. |
+| `--min-chars N` | `300` | Marks a shorter reply as not accepted. The line stays paid. |
+| `--gap SECONDS` | `5` | The pause between sessions. |
+| `--wait SECONDS` | `120` | How long each wait for offers or a lower fee takes. |
+| `--max-waits N` | `30` | Stops the run after this many waits. The wait for the wallet ends after as much time. |
+| `--max-misses N` | `20` | Stops the run after this many refused sessions. |
+| `--registry FILE` | none | A list of paid work to share between ledgers and tools: a line with a `key` is paid once. |
+| `--wallet-lock DIR` | none | Waits while this folder exists, then holds it, so that two tools don't use one wallet at once. |
+| `--wallet-stop-file FILE` | none | During that wait in the live view, the key `k` creates this file to ask the other tool to finish. |
+| `--rpc URL` | `https://testnet.flop.network` | The chain node that tells the fee multiplier. |
+| `--max-fee-multiplier N` | `50` | Waits while the chain's fee multiplier is above this. |
+| `--no-explorer` | off | Doesn't ask the block explorer for a session's channel, so the view has no link to it. Not with `--pick fast`. |
+| `--cli COMMAND` | none | The command to use instead of `npx @flop-labs/cli`. |
+| `--dry-run` | off | Shows which miner each line would go to, and spends nothing. |
+| `--live` | off | Shows the run in the live view, if it has a terminal. |
+| `--plain` | off | With `--live`: the plain view, even if Rich is installed. |
+
+**`floponce.py miners`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--model NAME` | `qwen/qwen3-14b` | Lists miners that offer this model. |
+| `--max-flop FLOP` | `2` | Leaves out offers that ask for more escrow than this. |
+| `--duration SECONDS` | `1200` | Leaves out offers for shorter sessions than this. |
+| `--indexer URL` | `https://hayesfloptribe.com`, `https://flopmesh.com` | Where to read the offers. Repeat it for more than one. |
+| `--exclude FILE` | none | Leaves out the miners in this file. Repeat it for more files. |
+
+**`floponce.py watch`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--db FILE` | `floponce.db` | The ledger to watch. Here it may also follow the command. |
+| `--plain` | off | The plain view, even if Rich is installed. |
+| `--once` | off | Prints the view once and ends, as it does without a terminal. |
+
+**`floponce.py status`** has no options of its own.
+
+**`floponce.py resolve LINE`**: `LINE` is the line's `id`. Give one of the first two.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--settled` | required | It was paid: the line is done. |
+| `--retry` | required | It was not paid: the line may run again. |
+| `--registry FILE` | none | Also updates the line's key in this list of paid work. |
+
+**`floponce.py render`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--out FILE` | required | The page to write. |
+| `--jobs FILE` | none | Takes the order, titles and links from this job file. |
+| `--ratio N` | `4` | Leaves out a reply if its prompt is more than this many times as long. |
+| `--min-chars N` | `300` | Leaves out shorter replies. |
+| `--title TEXT` | `floponce results` | The heading of the page. |
+
+**`floponce.py export`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--out FILE` | required | The file to write. |
+| `--jobs FILE` | none | Accepted, but not used by `export`. |
+| `--ratio N` | `4` | Accepted, but not used by `export`. |
+| `--min-chars N` | `300` | Accepted, but not used by `export`. |
+| `--title TEXT` | `floponce results` | Accepted, but not used by `export`. |
+
+</details>
+
 ## More
 
 - **[Reference](docs/REFERENCE.md):** what a run does step by step, all outcomes, every label in the live view, sharing a

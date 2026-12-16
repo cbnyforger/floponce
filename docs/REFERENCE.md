@@ -35,7 +35,8 @@ python3 start.py --dry-run     # stop after the dry run
 - It doesn't use a wallet lock. If another program signs with the same wallet, use `floponce.py` with `--wallet-lock`.
 - Without a terminal it asks nothing and runs nothing: it prints the `floponce.py` command for the same run and exits 2.
 
-The plain commands, for your own limits or a job without a terminal:
+The plain commands, for your own limits or a job without a terminal (the README lists
+[every command and option](../README.md#commands-and-options)):
 
 ```
 python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --dry-run
