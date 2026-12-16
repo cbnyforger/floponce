@@ -68,7 +68,7 @@ NEW_COLS = (("end_ts", "INTEGER"), ("completion_tokens", "INTEGER"), ("finish_re
 STATUS_COLS = ("pid INTEGER, started_ts INTEGER, updated_ts INTEGER, phase TEXT, line TEXT, miner TEXT, escrow REAL, pool INTEGER, "
                "fee REAL, note TEXT, stop_reason TEXT, model TEXT, cap INTEGER, tries INTEGER, per_miner INTEGER, duration INTEGER, "
                "max_fee REAL, dry_run INTEGER, lines TEXT")
-STATUS_NEW = (("pick", "TEXT"), ("typical", "INTEGER"))    # how the miners are picked; the usual settlement time of the one in session, s
+STATUS_NEW = (("pick", "TEXT"), ("typical", "INTEGER"), ("chain", "TEXT"))        # how the miners are picked; of the one in session: the usual settlement time, s, and the state of its channel
 
 def db(path):
     c = sqlite3.connect(path, isolation_level=None); c.execute("PRAGMA journal_mode=WAL")
@@ -246,7 +246,8 @@ class Lookup:
             if over and not self.until: return
             found = self.ask(self.until if over else time.monotonic() + ASK)
             if over: return
-            if found: return self.watch() if self.channel else None
+            if found and self.channel: self.tell("open"); self.watch()
+            if found: return
     def watch(self):
         """Two answers that the miner gave up, GRACE s apart and with no other answer between them, set `gone`. A failed question
         changes nothing, and the next one waits longer."""
@@ -254,8 +255,16 @@ class Lookup:
         while not self.over.wait(pause):
             try: state, _ = fate(self.channel)
             except Exception: pause = min(2 * pause, 120); continue
+            self.tell("paid" if state == "paid" else "open")
             if state == "gave up" and first: self.gone.set(); return
             first = state == "gave up"; pause = GRACE if first else CHECK
+    def tell(self, state):
+        """Save the state of the channel for the view, as long as this session runs."""
+        try:
+            c = sqlite3.connect(self.path, isolation_level=None, timeout=1)
+            try: c.execute("UPDATE run_status SET chain=? WHERE id=1 AND EXISTS(SELECT 1 FROM attempts WHERE id=? AND state='opening')", (state, self.aid))
+            finally: c.close()
+        except Exception: pass
     def ask(self, until):
         """Find the first channel that this wallet opened with this miner since the attempt began, and save it with the attempt. -> whether
         that is done. The wallet's address is compared here. After `until` nothing is written."""
@@ -581,7 +590,7 @@ def cmd_run(a):
                     raise
                 st["line"] = j["id"]
                 log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
-                note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], typical=typical(st, o["miner"]),
+                note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], chain=None, typical=typical(st, o["miner"]),
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
                 look = Lookup(a.db, aid, o["miner"], me); lost = False
                 try: r = run_session(a, o, j["prompt"], mt, look.gone); end = now(); lost = r["state"] == "failed" and not r.get("channel")      # (a refused open opened nothing)
@@ -840,6 +849,7 @@ def view(s, mode="watch", keys=None):
              progress=f"{fin} of {runnable} runnable lines finished", counts=[(f"{kinds.count(k)} {k}", k) for k in words],
              squares=[k for k in words if k != "skipped" for _ in range(kinds.count(k))], rows=shown, miners=[], log=[], max_fee=mf,
              insights=insights(att, rs, listed, alive),
+             chain=scrub(rs["chain"]) if alive and phase == "in_session" and rs.get("chain") else None,
              typical=mmss(rs["typical"]) if alive and phase == "in_session" and rs.get("typical") else None,
              pick=None if not rs.get("pick") else ("Fast miners are picked more often, by their public history. It is not a promise.", "grey") if rs["pick"] == "fast" else (scrub(rs["pick"]), "amber"))
     if alive and phase == "in_session":
@@ -994,7 +1004,8 @@ def screen(v, width, height=None, art=True, links=False):
             return ps
         r = rows[run]; t = session_time(v); opened = [("OPENED ", "grey"), (clock(r["ts"]), "b")]; cap = [("ESCROW CAP ", "grey")] + value(r["max"], "b")
         limit = [("LIMIT ", "grey"), (mmss(t[0]), "b"), (f" / {mmss(t[1])}", "grey")] if t else [("TOOK ", "grey"), (r["took"], "b")]      # no limit, none made up
-        explorer = [("EXPLORER ", "grey"), (Link("tx ↗", r["link"]), "link") if links and r["link"] else ("–   ", "grey")]        # as wide without a link
+        word = v["chain"] or ("tx" if links and r["link"] else "–"); linked = links and r["link"]            # the channel's own state: open until it is paid. The page's "Finalized" only means the block
+        explorer = [("EXPLORER ", "grey"), (Link(word + " ↗", r["link"]), "link") if linked else (word, "" if v["chain"] else "grey"), (" " * (4 - len(word) + 2 * (not linked)), "")]
         usual = [("typical ", "grey"), (v["typical"], "b")] if v["typical"] else None
         for parts in ([[opened, cap, limit, usual, explorer], [opened, limit, usual, explorer]] if usual else []) + [[opened, cap, limit, explorer], [opened, limit, explorer], [opened, limit], [limit]]:         # the row above has the escrow cap too, as MAX FLOP
             ps = joined(parts, ("   ", "")); n = (room - 4 - size(ps) - 13) // 2     # time used, not progress: the CLI reports nothing until it exits

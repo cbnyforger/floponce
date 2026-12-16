@@ -205,10 +205,11 @@ What the labels mean:
   it waits for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
 - **`LIMIT 2:12 / 30:00`**: the time used and the official CLI's time limit (`--duration` + 600 s). It is the limit for one
   session of one line, not for the run: it starts again for each line and each try.
-- **`EXPLORER tx ↗`**: a link to the session's page on the block explorer. It is `–` until the run knows the channel, and
-  in a terminal that isn't known to open links. The states of settled, failed and HELD lines are links too, without an
-  underline (Cmd-click or Ctrl-click, as your terminal does it); `status` prints the address of a held one. See
-  [links](#colours-fonts-and-icons).
+- **`EXPLORER open ↗`**: the state of the session's channel on the chain, `open` or `paid`, as a link to its page on the block
+  explorer. On that page, "Finalized" only means that the block with the opening is final, not that the session is over. It is
+  `–` until the run knows the channel, and `tx ↗` if it doesn't know the state. In a terminal that isn't known to open links
+  it is plain text. The states of settled, failed and HELD lines are links too, without an underline (Cmd-click or
+  Ctrl-click, as your terminal does it); `status` prints the address of a held one. See [links](#colours-fonts-and-icons).
 - **`typical 4:10`**: with `--pick fast`, the median time in which this miner's recent paid sessions settled. It is left out
   when the miner is unknown. `ESCROW CAP` makes room for it; the same number is in the row above, as `MAX FLOP`.
 - **`TIME USED`**: the same as tiles: `■` is the time used so far, `□` the time left (without Rich: `#` and `.`). It is not

@@ -317,7 +317,7 @@ class T(unittest.TestCase):
         finally: p.kill(); p.communicate(timeout=20)
         self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("No progress shows until the CLI exits.", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
-        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   EXPLORER -      TIME USED: #( \.)+ ")
+        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   EXPLORER -        TIME USED: #( \.)+ ")
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -682,6 +682,17 @@ class E(unittest.TestCase):
             self.setUp(); self.ex.kind, self.ex.fates = "one", fates; self.run_("ok", wait=1.8); self.assertEqual((self.rows(what="state, channel, detail"), len(self.calls())), ([("settled", "0xabc", "settled")], 1), fates); self.assertGreaterEqual(len(self.ex.events), 2, fates)
         self.setUp(); self.ex.kind, self.ex.fates = "one", ["drop", "down", "drop"]; self.run_("sleep"); self.assertEqual(self.rows(what="state, channel, detail"), self.GAVE_UP)      # a failed question only delays
         self.setUp(); self.ex.fates = ["drop"]; self.run_("ok", wait=1.8); self.assertEqual((self.rows(what="detail"), self.ex.events), ([("settled",)], []))        # two channels that could be ours: none is sure enough
+    def test_the_state_of_the_channel_is_saved_while_the_session_runs(self):
+        chain = lambda: self.rows(what="(SELECT chain FROM run_status), state") if os.path.exists(self.db) else []
+        def wait(p, want):
+            for _ in range(160):
+                try: got = chain()
+                except sqlite3.OperationalError: got = None
+                if got == want: return
+                time.sleep(.02)
+            p.kill(); self.fail(f"{got} instead of {want}")
+        self.ex.kind, self.ex.fates = "one", ["open", "drop", "open", "paid"]; p = self.start("ok", wait=3); wait(p, [("open", "opening")]); wait(p, [("paid", "opening")]); p.communicate(timeout=20); self.assertEqual(self.rows(), [("settled", "0xabc")])
+        f = load_tool(); look = f.Lookup(self.db, 1, "5M", None); look.tell("open"); self.assertEqual(chain(), [("paid", "settled")])                  # a late answer changes nothing
     def test_without_a_channel_or_the_explorer_the_session_goes_on(self):
         for kind, extra, url in (("none", (), None), ("error", (), None), ("one", ("--no-explorer",), None), ("one", (), "http://127.0.0.1:9")):
             self.setUp(); self.ex.kind, self.ex.fates = kind, ["drop"]; rc, _, _ = self.run_("ok", *extra, wait=1.2, url=url); self.assertEqual((rc, self.rows(what="state, detail"), self.ex.events), (0, [("settled", "settled")], []), kind)
@@ -939,8 +950,8 @@ class S(unittest.TestCase):
         st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=9, line="a", miner="5MinerAb", tries=3, cap=9, duration=1200, max_fee=50, lines='[{"id": "a"}]', typical=250, pick="fast"); snap = lambda **k: dict(V.snap(self, [dict(line="a", state="opening", ts=100, end_ts=None, miner="5MinerAb")], dict(st, **k), live="LIVE"), now=232)
         v = self.f.view(snap()); self.assertEqual((v["typical"], v["pick"]), ("4:10", ("Fast miners are picked more often, by their public history. It is not a promise.", "grey"))); bare = self.f.view(snap(typical=None, pick=None)); self.assertEqual((bare["typical"], bare["pick"]), (None, None))
         self.assertEqual({k: x for k, x in v.items() if k not in ("typical", "pick")}, {k: x for k, x in bare.items() if k not in ("typical", "pick")}); text = lambda v, w: ["".join(t for t, _ in ps) for ps in self.f.screen(v, w)]
-        for w in (40, 60, 80, 99, 100, 112, 126, 127, 132):
-            d = next(l for l in text(v, w) if "└ " in l); self.assertEqual("LIMIT 2:12 / 30:00   typical 4:10   EXPLORER –  " in d, w >= 100, (w, d)); self.assertEqual("ESCROW CAP" in d, w >= 117, (w, d)); self.assertIn("LIMIT 2:12 / 30:00", d); self.assertEqual("TIME USED: ■" in d, w >= 60); self.assertNotIn("typical", "".join(text(bare, w)))
+        for w in (40, 60, 80, 101, 102, 112, 118, 119, 126, 127, 132):
+            d = next(l for l in text(v, w) if "└ " in l); self.assertEqual("LIMIT 2:12 / 30:00   typical 4:10   EXPLORER –  " in d, w >= 102, (w, d)); self.assertEqual("ESCROW CAP" in d, w >= 119, (w, d)); self.assertIn("LIMIT 2:12 / 30:00", d); self.assertEqual("TIME USED: ■" in d, w >= 60); self.assertNotIn("typical", "".join(text(bare, w)))
         info = "\n".join(text(v, 112)); self.assertIn("• Fast miners are picked more often, by their public history. It is not a promise.\n", info); self.assertEqual(info.count("typical"), 1)
         for k in (dict(phase="between"), dict(phase="waiting_fee")): self.assertIsNone(self.f.view(snap(**k))["typical"])
     def test_an_older_ledger_gets_the_new_status_columns(self):
@@ -1199,9 +1210,9 @@ class V(unittest.TestCase):
                     self.assertEqual(frame(upto(a[:k])), frame(upto(b[:k])), (at, w, h))
     def test_the_line_in_session_is_expanded_in_the_table(self):
         row = lambda w, v=None: next(l for l in self.text(v or self.session(), w) if "└ " in l).strip("│ ")
-        for w, n in ((132, 20), (112, 10), (102, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   EXPLORER –      TIME USED: ■( [■□]){{{n - 1}}} +┘$")
-        for w in (101, 90, 85): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   EXPLORER –      TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
-        for w in (84, 79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
+        for w, n in ((132, 19), (112, 9), (104, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   EXPLORER –        TIME USED: ■( [■□]){{{n - 1}}} +┘$")
+        for w in (103, 90, 87): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   EXPLORER –        TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
+        for w in (86, 79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
         for w in (60, 50): self.assertRegex(row(w), r"^└ LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
         for w in (40, 60, 79, 112, 200):
             v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]; text = "\n".join(self.text(v, w))
@@ -1231,14 +1242,22 @@ class V(unittest.TestCase):
         for odd in ("0xabc", "0x" + "C" * 64, self.CH + "\n", "0x" + "c" * 60 + "\x1b]8;", "", 7): self.assertEqual({r["link"] for r in self.with_channels("session", odd)[0]["rows"]}, {None}, odd)
         retry = self.f.view(self.snap([dict(line="a", state="failed", channel=self.CH)], dict(phase="waiting_fee", line="a", tries=3, cap=9, lines='[{"id": "a"}]'), live="LIVE"))
         self.assertEqual([(r["state"], r["link"]) for r in retry["rows"]], [("waiting", None)])              # what it waits for is another session
+    def test_the_link_says_the_state_of_the_channel(self):
+        """"Finalized" on the explorer's page is about the block, not the session: so the link itself says whether the channel is open or paid, in the same room."""
+        v, _ = self.with_channels("session"); row = lambda v, links, w=112: next("".join(t for t, _ in ps) for ps in self.f.screen(v, w, None, links=links) if any("EXPLORER" in t for t, _ in ps))
+        for state, linked, plain in ((None, "tx ↗   ", "–      "), ("open", "open ↗ ", "open   "), ("paid", "paid ↗ ", "paid   ")):
+            x = dict(v, chain=state); self.assertIn("EXPLORER " + linked, row(x, True)); self.assertIn("EXPLORER " + plain, row(x, False)); self.assertEqual({row(x, l).index("TIME USED") for l in (True, False)}, {row(v, True).index("TIME USED")})
+            self.assertEqual([(str(t), t.url) for ps in self.f.screen(x, 112, None, links=True) for t, _ in ps if getattr(t, "url", None) and "↗" in t], [(linked.strip(), self.URL)])
+        st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=9, line="a", miner="5MinerAb", tries=3, cap=9, duration=1200, lines='[{"id": "a"}]', chain="open"); att = [dict(line="a", state="opening", ts=100, end_ts=None)]
+        self.assertEqual([self.f.view(self.snap(att, dict(st, **k), live=live))["chain"] for k, live in (({}, "LIVE"), (dict(chain=None), "LIVE"), (dict(phase="between"), "LIVE"), ({}, "DONE"), ({}, "STALE"))], ["open", None, None, None, None])
     def test_the_link_to_the_explorer(self):
         for name in self.STATES:
             v, bare = self.with_channels(name)
-            for w in (40, 60, 80, 84, 85, 101, 102, 112, 132):
+            for w in (40, 60, 80, 86, 87, 103, 104, 112, 132):
                 for h in (16, 23, 40, None):
                     s = self.f.screen(v, w, h, links=True); flat = lambda lines: ["".join(t for t, _ in ps) for ps in lines]; text = flat(s); got = self.links(s); at = (name, w, h)
                     self.assertEqual({u for _, u in got} - {self.URL}, set()); self.assertNotIn("0xc", "".join(text)); self.assertNotIn("http", "".join(text)); rows = self.table(text)
-                    words = [w_ for l in rows for w_ in re.findall(r"(?:■ )(settled|failed|HELD|in session)", l)]; detail = name == "session" and w >= 85
+                    words = [w_ for l in rows for w_ in re.findall(r"(?:■ )(settled|failed|HELD|in session)", l)]; detail = name == "session" and w >= 87
                     self.assertEqual(sorted(t for t, _ in got), sorted(words + ["tx ↗"] * detail), at)           # the state of each line, and the one in the detail line
                     self.assertEqual({st for ps in s for t, st in ps if t == "tx ↗"}, {"link@run"} if detail else set())
                     for off in (self.f.screen(v, w, h), self.f.screen(bare, w, h, links=True)):               # no links here, or none known yet: a dash, as wide
