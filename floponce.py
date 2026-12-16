@@ -825,8 +825,10 @@ def cmd_status(a):
     for s, n, e in c.execute("SELECT state, count(*), coalesce(sum(escrow),0) FROM attempts GROUP BY state"): print(f"{s:9} {n:4}  {e:g} FLOP escrow")
     n = c.execute("SELECT count(DISTINCT miner) FROM attempts WHERE state != 'noffer'").fetchone()[0]
     print(f"distinct miners {n}")
-    for lid, ch, d in c.execute("SELECT line, channel, detail FROM attempts WHERE state IN ('unknown','opening')"):
+    s = snapshot(a.db); running = s["status"]["line"] if s["live"] in ("LIVE", "LIVE?") and s["status"].get("phase") == "in_session" else None
+    for lid, ch, d, st in c.execute("SELECT line, channel, detail, state FROM attempts WHERE state IN ('unknown','opening')"):
         url = channel_url(ch)
+        if st == "opening" and lid == running: print(f"IN SESSION {lid}: channel {ch or '?'}{f' ({url})' if url else ''}"); continue
         print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Ask the chain with `check`, or look yourself (`flop channel ...`{f' or {url}' if url else ''}), then `resolve {lid} --settled|--retry`")
 
 def cmd_check(a):

@@ -332,7 +332,7 @@ class E2E(unittest.TestCase):
         self.each(full, (4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 116, 132, 148))
     def test_two_runs_on_one_ledger(self):
         w = self.world(); w.mode("wait:1"); a = w.start(RUN); w.until(lambda: w.read("opened")); rc, out, err = w.sh(RUN); self.assertEqual(rc, 1); self.assertIn("another floponce run", err); self.assertEqual(w.sh("python3 floponce.py check")[0], 1)
-        self.assertIn("in session", w.sh("python3 floponce.py watch")[1]); self.assertIn("HELD line-1", w.sh("python3 floponce.py status")[1]); rc, out, err = w.sh("python3 floponce.py resolve line-1 --retry"); self.assertEqual(rc, 1); self.assertIn("line-1 is in session now", err); a.communicate(timeout=30); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])
+        self.assertIn("in session", w.sh("python3 floponce.py watch")[1]); out = w.sh("python3 floponce.py status")[1]; self.assertIn("IN SESSION line-1: channel ", out); self.assertNotIn("HELD", out); rc, out, err = w.sh("python3 floponce.py resolve line-1 --retry"); self.assertEqual(rc, 1); self.assertIn("line-1 is in session now", err); a.communicate(timeout=30); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])
 
     def test_a_reader_that_goes_away_holds_nothing(self):
         for lines in (1, 2, 3):
@@ -389,7 +389,7 @@ class E2E(unittest.TestCase):
                 if stage == "between": extra += " --gap 30"; seen = lambda: w.paid() and w.states()[0][1] == "settled"
                 p = w.start(RUN + extra); w.until(seen); p.send_signal(sig); out, _ = p.communicate(timeout=30)
                 if sig == signal.SIGINT: self.assertEqual(p.returncode, 130, out); self.assertNotIn("Traceback", out); self.assertIn("interrupted (Ctrl-C)", out)
-                self.assertNotEqual(p.returncode, 0); self.assertEqual(os.path.isdir(w.path("wallet.lock")), stage == "wallet" or sig == signal.SIGKILL and stage in ("session", "between", "offers", "fee"), case)
+                self.assertEqual("HELD line-1: " in w.sh("python3 floponce.py status")[1], stage == "session", case); self.assertNotEqual(p.returncode, 0); self.assertEqual(os.path.isdir(w.path("wallet.lock")), stage == "wallet" or sig == signal.SIGKILL and stage in ("session", "between", "offers", "fee"), case)
                 if os.path.isdir(w.path("wallet.lock")): os.rmdir(w.path("wallet.lock"))
                 w.net.clear(); w.fee = 1; w.mode("ok"); extra = " --wallet-lock wallet.lock"
                 if stage == "session": rc, out, err = w.sh(RUN + extra); self.assertEqual(sum(w.paid().values()) - len([x for x in w.read("paid") if x["channel"] == w.read("opened")[0]["channel"]]), 2, out)      # its line is held, the others go on
