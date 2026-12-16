@@ -117,7 +117,7 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 `start.py` and `run --live` show the view during a run. `python3 floponce.py watch` shows it in another terminal; it only
 reads the ledger and never spends.
 
-<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal after a run that finished. At the top: the floponce name, a PAID RUN badge and the time, then SETTLED MAX 7.2 FLOP, 8 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines, hello-1 to hello-8, each settled on its first try with its miner, 0.9 FLOP at most, the time it took, its tokens and the note: reply accepted. Below: STATUS says DONE, end of the job file, 8 of 8 runnable lines finished; RECENT MINERS lists four miners with two settled sessions each; then LOG and INFO." width="100%"></p>
+<p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal after a run that finished. At the top: the floponce name, a PAID RUN badge and the time, then SETTLED MAX 7.2 FLOP, 8 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines, hello-1 to hello-8, each settled on its first try with its miner, 0.9 FLOP at most, the time it took, its tokens and the note: reply accepted. Below: STATUS says DONE, end of the job file, 8 of 8 lines finished; RECENT MINERS lists four miners with two settled sessions each; then LOG and INFO." width="100%"></p>
 
 This is a paid run after its last line, with made-up data: all eight lines settled, and every reply was accepted. `watch`
 shows `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
