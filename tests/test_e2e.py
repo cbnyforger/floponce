@@ -189,7 +189,7 @@ class E2E(unittest.TestCase):
             for c in commands(w.text(f)):
                 if c.startswith(("git clone", "read ", "npx ", "floponce ", "chmod", "ln ")): continue
                 c = c.replace("issue-3744", "line-1").replace("other.db", "floponce.db"); done.append(c)
-                if "start.py" in c or c == "python3 floponce.py": rc, out = self.talk(w, c, [("Number", b"q\r")] if c in ("python3 start.py", "python3 start.py --dry-run") else [("[y/N] ", b"n\r")] if "start.py" in c else [("quit", b"q")])
+                if "start.py" in c or c == "python3 floponce.py": rc, out = self.talk(w, c, [("Number", b"q\r")] if c.split()[1:3] in (["start.py"], ["start.py", "--dry-run"], ["start.py", "--max-flop"]) else [("[y/N] ", b"n\r")] if "start.py" in c else [("quit", b"q")])
                 elif "watch" in c: rc, out = self.talk(w, c, [("quit", b"q")])
                 else: rc, out, err = w.sh(c); out += err
                 self.assertEqual(rc, int("isn't held" in out and "resolve" in c), f"{f}: {c}\n{out[-1500:]}"); self.assertNotIn("Traceback", out, c)
@@ -206,6 +206,20 @@ class E2E(unittest.TestCase):
         w.sh(run + " wait $!"); self.assertEqual(list(w.paid().values()), [1])                    # started twice, paid once
         w = self.world(jobs=1); w.mode("wait:30"); w.sh(run + " echo $! > pid"); w.until(lambda: w.read("opened")); w.sh("kill $(cat pid)")      # `kill` works under nohup, and holds the line
         w.until(lambda: "HELD line-1" in w.sh(status)[1]); self.assertEqual(w.states(), [("line-1", "opening")]); self.assertFalse(w.read("paid"))
+    def test_the_flop_per_job_is_the_users_and_a_line_can_only_lower_it(self):
+        line = lambda i, **k: json.dumps(dict(id=f"line-{i}", prompt=f"Question {i}: what is an escrow?", max_tokens=600, **k)) + "\n"; w = self.world(offers=9)      # minimums from 0.5 to 0.58: 0.5 or 0.6 FLOP
+        w.put("jobs.jsonl", line(1, max_flop=.5) + line(2, max_flop=50) + line(3)); rc, out, err = w.sh(RUN + " --max-flop 0.6 --min-pool 1"); self.assertEqual(rc, 0, out + err)
+        self.assertIn("1 line with a max_flop above --max-flop: the limit stays 0.6 FLOP", out); cost = {x["prompt"][9]: float(x["escrow"]) for x in w.read("paid")}; self.assertEqual(sorted(cost), ["1", "2", "3"]); self.assertEqual(cost["1"], .5); self.assertLessEqual(max(cost.values()), .6)
+        w = self.world(); w.put("jobs.jsonl", line(1, max_flop=.2) + line(2)); rc, out, err = w.sh(RUN); self.assertIn("0 eligible offers at 0.2 FLOP or less (< 3); waiting", out); self.assertFalse(w.read("calls"))      # nothing that cheap: it waits, and never pays more
+        for bad in ("0", "-1", '"2"', "true", "NaN", "Infinity", "1e999", "[1]", "{}"):
+            w.put("jobs.jsonl", line(1)[:-2] + f', "max_flop": {bad}}}\n'); rc, out, err = w.sh(RUN + " --dry-run"); self.assertEqual((rc, out), (1, ""), bad); self.assertIn("jobs.jsonl:1: 'max_flop' must be a number above 0", err)
+    def test_start_takes_the_flop_per_session(self):
+        w = self.world(jobs=2); w.put("jobs.jsonl", w.text("jobs.jsonl") + json.dumps(dict(id="cheap", prompt="What is an escrow?", max_tokens=600, max_flop=.5)) + "\n")
+        rc, out = self.talk(w, "python3 start.py jobs.jsonl --max-flop 2.5", [("[y/N] ", b"n\r")]); self.assertEqual(rc, 0, out); self.assertIn("Up to 5.5 FLOP of escrow", out)      # 2.5 + 2.5 + 0.5
+        rc, out = self.talk(w, "python3 start.py jobs.jsonl", [("[y/N] ", b"n\r")]); self.assertIn("Up to 2.5 FLOP of escrow", out)                                                 # 1 + 1 + 0.5
+        rc, out, err = w.sh("python3 start.py batch --max-flop 3"); self.assertEqual(rc, 2); self.assertIn("--max-flop 3 ", out)                                                  # an example's own 1 FLOP is only the default
+        for bad in ("0", "-1", "nan", "x"): self.assertEqual(w.sh(f"python3 start.py batch --max-flop={bad}")[0], 2, bad)
+        self.assertFalse(w.read("calls"))
     def test_the_files_for_agents_link_only_to_what_exists(self):
         for f in ("AGENTS.md", "llms.txt"):
             links = re.findall(r"\]\(([^)]+)\)", pathlib.Path(ROOT, f).read_text(encoding="utf-8")); self.assertGreater(len(links), 3, f)

@@ -124,6 +124,9 @@ offer fits, it stops, and nothing is opened or charged.
 - **It spends real testnet FLOP.** For a first test, run a file with one line. `floponce.py run` has its own limits: `--cap`
   (sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default). Every opened session counts toward the
   cap, also one that failed, is held or was refunded. A refused one doesn't.
+- **You set the most FLOP per job.** A paid session costs its whole escrow, and floponce pays what the miner's offer asks, never more.
+  So a higher `--max-flop` gives you more miners to choose from, not better answers. For one job with a lower limit, add
+  `"max_flop": 0.5` to its line. A line can't go above `--max-flop`.
 - **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
 - **A held line waits for the chain.** If a session opened but didn't report a settle, its line is **held**, so it can't
   be paid twice. The next run asks the chain how it ended (not with
@@ -214,6 +217,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | Option | Default | What it does |
 |---|---|---|
 | `--dry-run` | off | Stops after the dry run. |
+| `--max-flop FLOP` | `1` | The most escrow for one session. |
 
 **`floponce.py run JOBS`**
 
@@ -222,7 +226,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | `--keystore FILE` | required | Your testnet wallet. |
 | `--password-env NAME` | none | The environment variable that holds the wallet's password. The official CLI needs it for a paid run. |
 | `--model NAME` | `qwen/qwen3-14b` | The model to buy. |
-| `--max-flop FLOP` | `2` | The most escrow for one session: offers that ask for more are left out. |
+| `--max-flop FLOP` | `2` | The most escrow for one session: offers that ask for more are left out. A line can set a lower one with `max_flop`. |
 | `--max-tokens N` | `1200` | The longest answer, for lines that don't set their own `max_tokens`. |
 | `--duration SECONDS` | `1200` | How long a session's channel may stay open. |
 | `--cap N` | `20` | The most sessions this ledger may ever open. Refused ones don't count. |

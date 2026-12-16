@@ -545,11 +545,17 @@ def load_jobs(path):
         try: ok = int(j.get("max_tokens") or 1) > 0
         except (TypeError, ValueError, OverflowError): ok = False
         if not ok: sys.exit(f"{path}:{n}: 'max_tokens' must be a whole number above 0")
+        m = j.get("max_flop")
+        if m is not None and (type(m) not in (int, float) or not 0 < m <= 10 ** 9): sys.exit(f"{path}:{n}: 'max_flop' must be a number above 0")
         if re.search("[\0\ud800-\udfff]", j["prompt"]): sys.exit(f"{path}:{n}: the prompt has a character that can't be sent (NUL or half an emoji)")
         j["id"] = str(j["id"])                             # as the ledger keeps it: 1 and "1" are one line
         if j["id"] in ids: sys.exit(f"{path}:{n}: duplicate id {j['id']}")
         ids.add(j["id"]); jobs.append(j)
     return jobs
+
+def most(max_flop, j):
+    """The most FLOP that this line's session may cost: --max-flop, or less if the line says so. A job file never raises what the user allowed."""
+    return max_flop if j.get("max_flop") is None else min(max_flop, j["max_flop"])
 
 def planned_gn(a, j): return gn_per_token(a.model) * (est_tokens(j["prompt"]) + int(j.get("max_tokens") or a.max_tokens))
 
@@ -650,6 +656,7 @@ def cmd_run(a):
     for lid, why in bad: log(f"skip {lid}: {why}")
     if not jobs: log(f"{a.jobs}: no lines to run")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
+    if over := sum((j.get("max_flop") or 0) > a.max_flop for j in todo): log(f"{over} line{'s' * (over != 1)} with a max_flop above --max-flop: the limit stays {a.max_flop:g} FLOP")
     misses = nmiss = 0
     reg = registry(a.registry) if a.registry else None
     me = None if a.no_explorer or a.dry_run else own_address(a.keystore)
@@ -698,14 +705,14 @@ def cmd_run(a):
                     stop("the wallet was still in use: stopping (if no other program uses it, remove the --wallet-lock folder)"); return
                 tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
                 note(c, phase="reading_offers", line=j["id"], miner=None, escrow=None, note="reading signed offers")
-                pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, a.max_flop, a.duration)
+                pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, most(a.max_flop, j), a.duration)
                         if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
                 note(c, pool=len(pool))
                 if len(pool) < max(1, a.min_pool):
-                    misses += 1
-                    if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers {misses} times: stopping"); return
-                    log(f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s", in_view=True)
-                    note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers (< {a.min_pool}); waiting {a.wait} s")
+                    misses += 1; few = f" at {j['max_flop']:g} FLOP or less" if most(a.max_flop, j) < a.max_flop else ""
+                    if misses > a.max_waits: stop(f"fewer than {a.min_pool} eligible offers{few} {misses} times: stopping"); return
+                    log(f"{len(pool)} eligible offers{few} (< {a.min_pool}); waiting {a.wait} s", in_view=True)
+                    note(c, phase="waiting_pool", note=f"{len(pool)} eligible offers{few} (< {a.min_pool}); waiting {a.wait} s")
                     time.sleep(a.wait); continue
                 ws = None
                 if a.pick == "fast": note(c, note="asking the explorer how fast the miners settle"); ws = rate(c, a, st, pool)

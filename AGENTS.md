@@ -32,8 +32,11 @@ test -f my-testnet-wallet.json && test -n "$FLOP_PW" && echo ready
 Every `id` is unique and never changes. A line is skipped, free, if its prompt has more than 4 times as many tokens as its
 `max_tokens`. A short reply is paid all the same.
 
-**3. Do a dry run.** It's free. `--cap` is the number of sessions and `--max-flop` the FLOP per session: put in the user's numbers,
-here and in step 4, and never higher ones. If the user gave none, start with 1 and 1.
+**3. Ask for the limits, then do a dry run.** It's free. Ask the user how many sessions to open (`--cap`) and the most FLOP one job
+may cost (`--max-flop`). Put in their numbers, here and in step 4, and never higher ones. If they gave none, start with 1 and 1.
+
+A paid session costs its whole escrow, and floponce pays what the miner's offer asks, never more. So a higher `--max-flop` gives
+more miners to choose from, not better answers. If one job should cost less than the others, add `"max_flop": 0.5` to its line.
 
 ```
 python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-env FLOP_PW --cap 1 --max-flop 1 --dry-run

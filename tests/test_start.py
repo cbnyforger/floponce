@@ -123,7 +123,7 @@ class S(unittest.TestCase):
         for name in ("batch", "miner", "probe", "unattended"):              # "one session less than the limits below"
             x = self.look(f"examples/{name}.jsonl"); self.assertEqual((x[4], x[6]), (len(self.ids(name)),) * 2)
             self.assertRegex(ex, rf"\(#{name}\) \|[^|]+\| {x[6] + 1} FLOP \|")
-        self.assertIn("as many sessions as your file has unpaid lines, with up to 1 testnet FLOP of escrow each", readme); self.assertIn("| Escrow per session | up to 1 FLOP | up to 2 FLOP (`--max-flop`) |", ref)
+        self.assertIn("as many sessions as your file has unpaid lines, with up to 1 testnet FLOP of escrow each", readme); self.assertIn("| Escrow per session | up to 1 FLOP (`--max-flop`) | up to 2 FLOP (`--max-flop`) |", ref)
         src = Path(base.TOOL).read_text(); default = lambda o: re.search(rf'add_argument\("{o}", type=\w+, default=([\d.]+)', src).group(1)
         self.assertEqual([float(default(o)) for o in ("--cap", "--max-flop", "--tries")], [20, 2, 3]); self.assertIn("(sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default)", readme)
     def test_held_lines_stay_held(self):

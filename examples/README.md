@@ -15,7 +15,8 @@ example has its own ledger (`--db`), so it has its own spending limit and never 
 | [Miner](#miner) | miner operators who also use floponce | 2 FLOP |
 | [Probe](#probe) | people who build on FLOP or test it | 2 FLOP |
 
-The limit is testnet FLOP of escrow (`--cap` × `--max-flop`); chain fees come on top. It allows one session more than the
+The limit is testnet FLOP of escrow (`--cap` × `--max-flop`); chain fees come on top. The examples use 1 FLOP per session. To
+change that, give another `--max-flop` in the command, or `python3 start.py batch --max-flop 3`. It allows one session more than the
 file has lines, so one failed session doesn't stop the example.
 
 ## Batch

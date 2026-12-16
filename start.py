@@ -4,9 +4,10 @@
     python3 start.py               # a menu: your own jobs.jsonl, or one of the examples
     python3 start.py batch         # an example by its name, or the path of a job file: no menu
     python3 start.py --dry-run     # stop after the dry run
+    python3 start.py --max-flop 3  # let a session cost up to 3 FLOP, not 1
 
 It needs your wallet as my-testnet-wallet.json in this folder. Each start opens at most as many sessions as the file has
-unpaid lines, with up to 1 FLOP of escrow each, and only after you say yes. All it does is call floponce.py next to it; for
+unpaid lines, with up to 1 FLOP of escrow each (or your --max-flop), and only after you say yes. All it does is call floponce.py next to it; for
 other limits, run that yourself (docs/REFERENCE.md).
 """
 import argparse, getpass, glob, os, pathlib, shlex, shutil, signal, sqlite3, subprocess, sys
@@ -21,7 +22,7 @@ except ModuleNotFoundError as e:
 HERE = os.path.dirname(os.path.realpath(__file__)); EXAMPLES = os.path.join(HERE, "examples")
 WALLET = os.path.join(HERE, "my-testnet-wallet.json"); OWN = os.path.join(HERE, "jobs.jsonl")
 MY_MINERS = os.path.join(EXAMPLES, "my-miners.txt"); REGISTRY = os.path.join(HERE, "work.db")
-MAX_FLOP = 1                                               # escrow per session
+MAX_FLOP = 1                                               # escrow per session, unless --max-flop says otherwise
 DEFAULTS = SimpleNamespace(model="qwen/qwen3-14b", max_tokens=1200, max_gn=240000, ratio=4.0)      # floponce run's own, for guard()
 CLI = f"npx @flop-labs/cli@{floponce.CLI_VERSION}"
 NO_WALLET = f"""There is no my-testnet-wallet.json in {HERE}
@@ -63,7 +64,7 @@ def look(path):
     except OSError as e: raise Unreadable(f"can't read {rel(path)} ({e.strerror})") from None
     except (ValueError, TypeError, AttributeError) as e: raise Unreadable(f"{rel(path)}: every line must be a JSON object with an 'id' and a 'prompt' ({e})") from None
     x.title = " ".join(str(jobs[0].get("title") or jobs[0]["prompt"]).split()) if jobs else ""; x.more = len(jobs) - 1
-    x.title = "".join(ch for ch in x.title if ch.isprintable()); tries = [0]; opened = 0
+    x.title = "".join(ch for ch in x.title if ch.isprintable()); tries = [0]; opened = cost = 0
     ledger = read(x.db, "attempts"); registry = read(REGISTRY, "work") if x.keyed else None
     try:
         keys = dict(registry.execute("SELECT key, state FROM work")) if registry else {}
@@ -73,15 +74,15 @@ def look(path):
             if state == "open" and j.get("key") in keys: state = "done" if keys[j["key"]] == "settled" else "hold"      # by another tool or ledger
             if state == "open" and too_long[j["id"]]: state = "skip"; x.skipped.append(f"{j['id']}: {too_long[j['id']]}")
             else: {"done": x.paid, "hold": x.held, "open": x.run}[state].append(str(j["id"]))
-            if state == "open": tries.append(sum(r[0] not in floponce.NO_TRY for r in rows))
+            if state == "open": tries.append(sum(r[0] not in floponce.NO_TRY for r in rows)); cost += floponce.most(MAX_FLOP, j)
     except sqlite3.Error as e: raise Unreadable(f"can't read the ledger of {x.name} ({e})") from None
     finally: [c.close() for c in (ledger, registry) if c]
     # floponce counts sessions and tries over the ledger's whole life, so this start's share goes on top of what is there.
-    x.cap = opened + len(x.run); x.tries = max(tries) + 1; x.cost = len(x.run) * MAX_FLOP
+    x.cap = opened + len(x.run); x.tries = max(tries) + 1; x.cost = round(cost, 6)
     return x
 
 def floponce_args(x):
-    return ["--db", rel(x.db), "run", rel(x.path), "--keystore", rel(WALLET), "--password-env", "FLOP_PW", "--max-flop", str(MAX_FLOP),
+    return ["--db", rel(x.db), "run", rel(x.path), "--keystore", rel(WALLET), "--password-env", "FLOP_PW", "--max-flop", f"{MAX_FLOP:.12g}",
             "--cap", str(x.cap), "--tries", str(x.tries)] + (["--registry", rel(REGISTRY)] if x.keyed else []) + \
            (["--exclude", rel(MY_MINERS)] if os.path.isfile(MY_MINERS) else [])
 
@@ -132,7 +133,7 @@ def menu():
         except Unreadable as e: print(f"Skipped {os.path.basename(p)}: {e}")
     if not xs: sys.exit("There is no job file to run.")
     rows = [(str(i), x.name, ", ".join(f"{len(v)} {k}" for v, k in ((x.run, "to run"), (x.paid, "paid"), (x.held, "held"), (x.skipped, "too long")) if v) or "empty",
-             f"up to {x.cost} FLOP" if x.run else "nothing to run") for i, x in enumerate(xs, 1)]
+             f"up to {x.cost:g} FLOP" if x.run else "nothing to run") for i, x in enumerate(xs, 1)]
     ws = [max(len(r[k]) for r in rows) for k in range(4)]; room = max(12, min(48, shutil.get_terminal_size((100, 40))[0] - sum(ws) - 12))
     print("\nWhat do you want to run?\n")
     for r, x in zip(rows, xs):
@@ -155,9 +156,12 @@ def find(name):
     sys.exit(f"There is no job file or example called {name}. Examples: {', '.join(names)}.")
 
 def main():
+    global MAX_FLOP
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jobs", nargs="?", help="an example's name or the path of a job file (default: a menu)")
-    ap.add_argument("--dry-run", action="store_true", help="stop after the dry run"); a = ap.parse_args()
+    ap.add_argument("--dry-run", action="store_true", help="stop after the dry run")
+    ap.add_argument("--max-flop", type=floponce.AMOUNT, default=MAX_FLOP, metavar="FLOP", help="the most FLOP of escrow for one session (default 1); a line's own max_flop can only be lower")
+    a = ap.parse_args(); MAX_FLOP = a.max_flop
     if not os.path.isfile(WALLET): sys.exit(NO_WALLET)
     terminal = sys.stdin.isatty() and sys.stdout.isatty()
     try: x = menu() if terminal and not a.jobs else recheck(look(find(a.jobs or OWN))) if terminal else look(find(a.jobs or OWN))
@@ -176,7 +180,7 @@ def main():
     print(flush=True)
     rc = call(x, "--dry-run")
     if rc or a.dry_run: return rc
-    if ask(f"\nRun it now? Up to {x.cost} FLOP of escrow, plus chain fees [y/N] ").strip().lower() not in ("y", "yes"):
+    if ask(f"\nRun it now? Up to {x.cost:g} FLOP of escrow, plus chain fees [y/N] ").strip().lower() not in ("y", "yes"):
         print("Not run. No session was opened."); return 0
     password = os.environ.get("FLOP_PW") or ask("Wallet password: ", getpass.getpass)
     if not password: sys.exit("No password, so nothing was run.")

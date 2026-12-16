@@ -17,6 +17,7 @@ The details behind the [README](../README.md). `python3 floponce.py run --help` 
 python3 start.py               # a menu: your own jobs.jsonl, or one of the examples
 python3 start.py batch         # an example by its name, or the path of a job file: no menu
 python3 start.py --dry-run     # stop after the dry run
+python3 start.py --max-flop 3  # up to 3 FLOP per session, not 1
 ```
 
 `start.py` calls `floponce.py`, with limits for that one start:
@@ -24,7 +25,7 @@ python3 start.py --dry-run     # stop after the dry run
 | | `start.py`, each start | `floponce.py run`, by default |
 |---|---|---|
 | Sessions it can open | the lines still to run; settled and held lines are skipped | 20 in the ledger, ever (`--cap`) |
-| Escrow per session | up to 1 FLOP | up to 2 FLOP (`--max-flop`) |
+| Escrow per session | up to 1 FLOP (`--max-flop`) | up to 2 FLOP (`--max-flop`) |
 | Lines that failed before | may run again | up to 3 tries per line, ever (`--tries`) |
 
 - It uses `my-testnet-wallet.json` in the project folder. The password comes from `FLOP_PW`; if that isn't set, it asks. It
@@ -54,7 +55,7 @@ For each line, in order:
    - estimated compute ≤ `--max-gn` (240,000 G_n; prompt + `max_tokens` × the model's G_n per token);
    - prompt ≤ `--ratio` × `max_tokens` (4×). Send prompts that need a real answer, not padding.
 3. Read live signed offers from the indexers (`--indexer`, default: hayesfloptribe.com and flopmesh.com). Keep offers
-   for `--model`, with a minimum escrow ≤ `--max-flop`, a duration ≥ `--duration`, and a miner that isn't in your
+   for `--model`, with a minimum escrow ≤ `--max-flop` (or the line's lower `max_flop`), a duration ≥ `--duration`, and a miner that isn't in your
    `--exclude` files, hasn't been tried for this line, and is under `--per-miner`.
 4. Wait while fewer than `--min-pool` offers are eligible, or while the chain fee multiplier (read from `--rpc`) is above
    `--max-fee-multiplier` (50x, the official CLI's own pre-open ceiling, which it doesn't let you raise). Leave out offers that
@@ -133,7 +134,12 @@ The history comes from the public explorer (testnet.flopscan.io). It is not a pr
 ## Job file fields
 
 One JSON object per line, in UTF-8. Empty lines and lines that begin with `#` are skipped. `id` and `prompt` are required. `id` must be unique and stable: it is what makes a line "paid
-once". `max_tokens`, `title`, `url` and `key` are optional; `title` and `url` appear on the rendered page.
+once". `max_tokens`, `max_flop`, `title`, `url` and `key` are optional; `title` and `url` appear on the rendered page.
+
+**`max_flop`** is the most FLOP of escrow for this line. It can only lower the run's `--max-flop`: a line that asks for more stays at
+`--max-flop`, and the run says so when it starts. The escrow is the price: the official CLI pays it in full when a session settles.
+floponce sends the minimum of the miner's offer, rounded up to 0.1 FLOP. With a low limit fewer offers fit, so a line can wait for
+`--min-pool` offers, and after `--max-waits` waits the run stops.
 
 ```json
 {"id": "issue-3744", "prompt": "Summarise this thread ...", "max_tokens": 1200, "title": "#3744: ...", "url": "https://..."}
