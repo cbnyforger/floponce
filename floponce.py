@@ -431,6 +431,7 @@ def run_session(a, o, prompt, max_tokens, gone=None):
     npm = not ch and not j and rc and re.search(r"(?m)^npm (?:error|ERR!) code (?!ELIFECYCLE)E\w+", stderr)
     if npm: return dict(state="noffer", detail=stderr.strip()[:300], stop=f"npx can't get the FLOP CLI: {npm.group()}")
     broke = dict(stop=f"the wallet can't pay for a session: {detail[:200]}") if j and NO_FLOP.search(detail) else {}
+    if not ch and j and detail.startswith("RPC unreachable: "): return dict(state="noffer", detail=detail[:300])      # the CLI connects before it opens anything
     if not ch and not broke and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
         return dict(state="noffer", detail=detail[:300])
     if ch: return dict(state="unknown", channel=ch, detail=detail[:300], **broke)   # a channel exists: settle or refund is not ours to guess
@@ -784,7 +785,7 @@ def cmd_run(a):
                 if r["state"] == "unknown" or r.get("skip"): break
                 if r["state"] == "noffer":
                     nmiss += 1
-                    if nmiss >= a.max_misses: stop(f"{nmiss} opens refused before a channel (offers gone or fees): stopping"); return
+                    if nmiss >= a.max_misses: stop(f"{nmiss} opens refused before a channel (offers gone, fees or no connection): stopping"); return
                 time.sleep(a.gap)
             time.sleep(a.gap)
         fm = fee_multiplier(a.rpc) if a.dry_run and todo else None

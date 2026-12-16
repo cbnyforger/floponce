@@ -65,7 +65,7 @@ HH:MM:SS l0 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
 HH:MM:SS l0: noffer direct session open refused: chain fee multiplier 84.5
 HH:MM:SS l0 -> 5Miner3 qwen/qwen3-14b escrow 1 FLOP
 HH:MM:SS l0: noffer direct session open refused: chain fee multiplier 84.5
-HH:MM:SS 3 opens refused before a channel (offers gone or fees): stopping
+HH:MM:SS 3 opens refused before a channel (offers gone, fees or no connection): stopping
 -- stderr
 
 ## no offer: nooffer --max-misses 2
@@ -75,7 +75,7 @@ HH:MM:SS l0 -> 5Miner2 qwen/qwen3-14b escrow 1 FLOP
 HH:MM:SS l0: noffer no live signed offer matches
 HH:MM:SS l0 -> 5Miner1 qwen/qwen3-14b escrow 1 FLOP
 HH:MM:SS l0: noffer no live signed offer matches
-HH:MM:SS 2 opens refused before a channel (offers gone or fees): stopping
+HH:MM:SS 2 opens refused before a channel (offers gone, fees or no connection): stopping
 -- stderr
 
 ## cap 2: ok --cap 2

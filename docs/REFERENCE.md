@@ -67,7 +67,7 @@ For each line, in order:
 | Outcome | Meaning | Next |
 |---|---|---|
 | `settled` | channel settled, reply stored (or paid on the chain, but no reply received) | line done, never paid again |
-| `noffer` | nothing opened: offer gone, the CLI refused on fees, or it couldn't start or open the wallet | try another offer (doesn't count as a try or toward the cap); the last two stop the run |
+| `noffer` | nothing opened: offer gone, the CLI refused on fees or couldn't reach the chain, or it couldn't start or open the wallet | try another offer (doesn't count as a try or toward the cap). A CLI that can't start or can't open the wallet stops the run; after `--max-misses` refused opens it stops too |
 | `failed` | no channel opened | retry on another miner, up to `--tries`; if the wallet can't pay, the run stops, because an open that fails on the chain still costs its fee |
 | `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up), or the CLI broke off and nobody can say whether a channel exists | **held** until the chain shows how it ended, or you `resolve` it |
 | `refunded` | a held session whose whole escrow came back, as the chain shows | the next run tries another miner (doesn't count as a try, but counts toward the cap) |

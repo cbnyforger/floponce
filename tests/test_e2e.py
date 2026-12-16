@@ -42,6 +42,7 @@ assert words[:2] == ["session", "run"] and "--json" in a and o["--network"] == "
 modes = open(os.path.join(W, "cli")).read().split(); say("calls", prompt=o["--prompt"], miner=o["--miner"], escrow=o["--max-flop"])
 mode = modes[min(len(open(os.path.join(W, "calls")).readlines()), len(modes)) - 1]; how, _, arg = mode.partition(":")
 if how == "nooffer": fail("no live signed offer matches the miner")
+if how == "norpc": fail("RPC unreachable: could not connect to wss://testnet.flop.network: [object ErrorEvent]")
 if how == "fee": fail("direct session open refused: chain fee multiplier 59.6x exceeds ceiling 50x")
 if how == "funds": say("fees", miner=o["--miner"]); fail('direct session open failed: Tx failed: {"token":"FundsUnavailable"}')
 if how == "fees1010": fail("transaction submission failed: 1010: Invalid Transaction: Inability to pay some fees , e.g. account balance too low")
@@ -359,6 +360,10 @@ class E2E(unittest.TestCase):
     def test_offers_that_are_gone(self):
         w = self.world(); w.mode("nooffer fee nooffer ok"); self.assertEqual(w.sh(RUN + " --tries 1")[0], 0); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])      # a refused open is not a try
         w = self.world(); w.mode("nooffer"); rc, out, err = w.sh(RUN + " --max-misses 4"); self.assertEqual(len(w.read("calls")), 4); self.assertIn("4 opens refused", out); self.assertEqual({s for _, s in w.states()}, {"noffer"})
+    def test_a_cli_that_cant_reach_the_chain_opened_nothing(self):
+        w = self.world(); w.mode("norpc norpc norpc norpc ok"); rc, out, err = w.sh(RUN + " --tries 1 --cap 3"); self.assertEqual((rc, sorted(w.paid().values())), (0, [1, 1, 1]), out + err)      # no try, and not toward the cap
+        self.assertEqual(len(w.read("calls")), 7); self.assertIn("RPC unreachable", w.sh("python3 examples/bug_report.py floponce.db")[1])
+        w = self.world(); w.mode("norpc"); rc, out, err = w.sh(RUN + " --max-misses 4"); self.assertEqual(len(w.read("calls")), 4); self.assertIn("4 opens refused before a channel (offers gone, fees or no connection): stopping", out)
 
     # ---------- a CLI that misbehaves: whatever it does, no line is paid twice ----------
     def test_a_cli_that_crashes_or_prints_nonsense(self):
