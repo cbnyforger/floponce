@@ -73,7 +73,7 @@ def look(path):
             if state == "open" and j.get("key") in keys: state = "done" if keys[j["key"]] == "settled" else "hold"      # by another tool or ledger
             if state == "open" and too_long[j["id"]]: state = "skip"; x.skipped.append(f"{j['id']}: {too_long[j['id']]}")
             else: {"done": x.paid, "hold": x.held, "open": x.run}[state].append(str(j["id"]))
-            if state == "open": tries.append(sum(r[0] != "noffer" for r in rows))
+            if state == "open": tries.append(sum(r[0] not in floponce.NO_TRY for r in rows))
     except sqlite3.Error as e: raise Unreadable(f"can't read the ledger of {x.name} ({e})") from None
     finally: [c.close() for c in (ledger, registry) if c]
     # floponce counts sessions and tries over the ledger's whole life, so this start's share goes on top of what is there.
@@ -97,9 +97,17 @@ def call(x, *extra, password=None):
 
 def held_help(x):
     key = ["--registry", rel(REGISTRY)] if x.keyed else []
-    return (f"Held, so that nothing is paid twice: {', '.join(x.held)}\n  See why:    {shown('--db', rel(x.db), 'status')}\n"
-            f"  Then decide: {shown('--db', rel(x.db), 'resolve', x.held[0], '--settled', *key)}   (it was paid)\n"
-            f"           or: {shown('--db', rel(x.db), 'resolve', x.held[0], '--retry', *key)}   (it was not)")
+    return (f"Held, so that nothing is paid twice: {', '.join(x.held)}\n  Ask the chain: {shown('--db', rel(x.db), 'check', *key)}   (free)\n"
+            f"  Or decide: {shown('--db', rel(x.db), 'resolve', x.held[0], '--settled', *key)}   (it was paid)\n"
+            f"         or: {shown('--db', rel(x.db), 'resolve', x.held[0], '--retry', *key)}   (it was not)")
+
+def recheck(x):
+    """Held lines: let floponce ask the chain how they ended (free, public data), then look again. Some may be done or free to run now."""
+    if not x.held or not os.path.exists(x.db): return x          # held by another tool: not this ledger's to ask about
+    print(f"\nAsking the chain about {len(x.held)} held line{'s' * (len(x.held) > 1)}:", flush=True)
+    subprocess.run([sys.executable, os.path.join(HERE, "floponce.py"), "--db", rel(x.db), "check", *(["--registry", rel(REGISTRY)] if x.keyed else [])])
+    try: return look(x.path)
+    except Unreadable: return x
 
 def nothing(x):
     out = [f"{x.name}: nothing to run."]
@@ -131,6 +139,7 @@ def menu():
         got = ask(f"Number, or q to quit{' [1]' if enter else ''}: ").strip().lower() or enter
         if got in ("q", "quit"): return None
         x = next((x for i, x in enumerate(xs, 1) if got in (str(i), x.name.lower())), None)
+        if x: x = recheck(x)
         if x and x.run: return x
         print(nothing(x) if x else f"Type a number from 1 to {len(xs)}.")
 
@@ -146,7 +155,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="stop after the dry run"); a = ap.parse_args()
     if not os.path.isfile(WALLET): sys.exit(NO_WALLET)
     terminal = sys.stdin.isatty() and sys.stdout.isatty()
-    try: x = menu() if terminal and not a.jobs else look(find(a.jobs or OWN))
+    try: x = menu() if terminal and not a.jobs else recheck(look(find(a.jobs or OWN))) if terminal else look(find(a.jobs or OWN))
     except Unreadable as e: sys.exit(f"Not running: {e}")
     if not x: return 0
     if not x.run: print(nothing(x)); return 0

@@ -33,8 +33,8 @@ spending.
 
 **You have a batch of prompts** (summaries, digests, translations, test questions)
 - Put them in one file, set a limit and start it with one command.
-- If the run stops halfway, start it again. Settled lines are skipped. A held line
-  stays held until you resolve it.
+- If the run stops halfway, start it again. Settled lines are skipped. A line
+  whose outcome isn't clear yet is held, and the next run checks the chain first.
 - **Try it:** [a summary, a rewrite, a translation and a test question](examples/README.md#batch)
 
 **You run unattended jobs or build an agent**
@@ -97,12 +97,20 @@ python3 floponce.py render --jobs jobs.jsonl --out results.md
 ## Before you spend
 
 - **It spends real testnet FLOP.** For a first test, run a file with one line. `floponce.py run` has its own limits: `--cap`
-  (sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default). Failed and held sessions count toward the
-  cap; refused ones don't.
+  (sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default). Every opened session counts toward the
+  cap, also one that failed, is held or was refunded. A refused one doesn't.
 - **Your prompts are public.** Each one goes to a miner you don't control. Send only text you'd be happy to publish.
-- **Some lines need your decision.** If a session opened but didn't report a settle, its line is **held**, so it can't be
-  paid twice. Look up the channel (`floponce.py status` prints its page, if the run learned it), then tell floponce what
-  happened:
+- **A held line waits for the chain.** If a session opened but didn't report a settle, its line is **held**, so it can't
+  be paid twice. Every run asks the chain how it ended, and so does `python3 floponce.py check`, which is free:
+
+  | The chain shows | The line becomes |
+  |---|---|
+  | The miner was paid | **paid**: done, even if no reply came |
+  | The whole escrow came back | **refunded**: the next run tries it again |
+  | Nothing final yet | still **held** |
+
+  A refund doesn't come by itself: [your wallet has to claim it](docs/REFERENCE.md#what-a-run-does). If you know better
+  than the chain check, decide yourself:
 
   ```
   python3 floponce.py resolve issue-3744 --settled   # it was paid: the line is done
@@ -132,7 +140,7 @@ reads the ledger and never spends.
 <p align="center"><img src="assets/floponce-live-view.png" alt="The live view in a terminal during a run. At the top: the FLOPONCE logo two rows high, a PAID RUN badge and the time, then SETTLED MAX 2.7 FLOP, 5 of 20 sessions opened, 70 eligible offers, a fee multiplier of 12.3x, the model and the ledger. A table lists eight lines: hello-1 and hello-4 settled with the note reply accepted; hello-2 settled with the note paid, but no reply received; hello-3 HELD with the note miner gave up; claim the escrow back; hello-5 in session for 2:12 of 30:00, with a link to the block explorer; hello-6 to hello-8 queued. Below: STATUS says LIVE, 4 of 8 lines finished; then RECENT MINERS, LOG and INFO." width="100%"></p>
 
 This is a paid run at its fifth line, with made-up data. Three lines settled, one of them without a reply. One miner gave up:
-floponce moved on after three minutes, and that line stays HELD, so it is never paid twice. `watch` shows
+floponce moved on after three minutes, and that line is HELD until the chain shows how it ended. `watch` shows
 `READ-ONLY: SPENDS NOTHING` instead of `PAID RUN`.
 
 For this look, run `pip install rich`. Without it, the same view is plain text. If your terminal changes the look, see
@@ -149,7 +157,8 @@ terminal's raw output can carry them.
 | `floponce.py miners` | Lists how fast the miners on offer settled lately. Free. |
 | `floponce.py watch` | Shows the live view of a ledger. It only reads. |
 | `floponce.py status` | Prints the totals of a ledger and its held lines. |
-| `floponce.py resolve LINE` | Says what happened to a held line: paid, or not. |
+| `floponce.py check` | Asks the chain how the held lines ended, and updates them. Free. |
+| `floponce.py resolve LINE` | Lets you say what happened to a held line: paid, or not. |
 | `floponce.py render` | Writes the replies to a Markdown page. |
 | `floponce.py export` | Writes the whole ledger to a JSONL file, replies included. |
 
@@ -227,6 +236,12 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | `--once` | off | Prints the view once and ends, as it does without a terminal. |
 
 **`floponce.py status`** has no options of its own.
+
+**`floponce.py check`**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--registry FILE` | none | The registry of the run, so that the work keys follow. Needed for a held line with a key. |
 
 **`floponce.py resolve LINE`**: `LINE` is the line's `id`. Give one of the first two.
 

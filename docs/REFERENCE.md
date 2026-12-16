@@ -47,7 +47,8 @@ python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-
 
 For each line, in order:
 
-1. Skip it if the ledger shows a settled session (done) or an open/unknown one (held, see below).
+1. Skip it if the ledger shows a settled session (done). If it shows an open/unknown one (held), ask the chain how that ended
+   ([held lines](#held-lines)), and skip the line unless its escrow came back.
 2. Check the line against two guards and skip it if either fails:
    - estimated compute ≤ `--max-gn` (240,000 G_n; prompt + `max_tokens` × the model's G_n per token);
    - prompt ≤ `--ratio` × `max_tokens` (4×). Send prompts that need a real answer, not padding.
@@ -65,7 +66,8 @@ For each line, in order:
 | `settled` | channel settled, reply stored (or paid on the chain, but no reply received) | line done, never paid again |
 | `noffer` | nothing opened: offer gone, or the CLI refused on fees | try another offer (doesn't count as a try or toward the cap) |
 | `failed` | no channel opened | retry on another miner, up to `--tries` |
-| `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up) | **held**: check it yourself, then `resolve` |
+| `unknown` | a channel exists but the CLI didn't report a settle (or timed out, or the miner gave up) | **held** until the chain shows how it ended, or you `resolve` it |
+| `refunded` | a held session whose whole escrow came back, as the chain shows | the next run tries another miner (doesn't count as a try, but counts toward the cap) |
 
 While a session runs, the run asks the block explorer every 30 seconds what became of its channel, and once or twice more
 if the session ends without a clear result (not with `--no-explorer`). Two answers change something; no answer never does:
@@ -75,6 +77,18 @@ if the session ends without a clear result (not with `--no-explorer`). Two answe
   true a minute later, the run stops the CLI, holds the line and goes on with the next one.
 - **The session was paid**, though the CLI ended without saying so. The line is done: `paid, but no reply received`. A
   line that you `resolve` with `--settled` reads the same.
+
+### Held lines
+
+A run asks the explorer about a held line when it reaches that line, and every 5 minutes about all held ones in its ledger.
+`floponce.py check` asks once, without a run. It is free and needs no wallet. `--no-explorer` and `--dry-run` ask nothing.
+
+- **`Settled` is final on the chain**: the line is done, as `paid`. It has no reply.
+- **`TimedOutRefunded` is final, and the amount is the whole escrow**: the line is `refunded`, and its work key is free again.
+  The run that saw it goes on; a line it has already passed waits for the next run.
+- **Anything else, or no answer**: the line stays held.
+- **The channel may not be its own**: if the CLI named no channel and your wallet opened two with that miner at the time, or the
+  line is from an older floponce, only `resolve` can decide.
 
 **The escrow of a held line doesn't come back by itself.** If the session was never paid, the wallet that opened it can
 claim the escrow with the chain call `computeChannel.timeout`, but not before the channel is `--duration` **blocks** old:
@@ -196,7 +210,9 @@ What the labels mean:
   with `--wallet-stop-file`. `watch` has `c` and `q`. Without a terminal to type in, or in the background, there are no keys.
 - **`SETTLED MAX`**: the escrow caps of the settled sessions, added up: the minimums of their offers. It is not the bill:
   a session can cost less. The chain has the real figures.
-- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed and held lines count.
+- **`CAP n/N opened`**: what `--cap` counts: every open except a refused one, so failed, held and refunded lines count.
+- **`paid` and `refunded`** (next to `settled`, `HELD` and the others): what [the chain showed](#held-lines) about a held line. `paid`
+  is done without a reply; `refunded` runs again in the next run.
 - **`POOL` and `FEE`**: the eligible offers and the chain's fee multiplier at the last check. `INFO` names the multiplier above
   which the run waits (`--max-fee-multiplier`).
 - **`MODEL` and `DB`**: the model the run buys, and the file name of its ledger.

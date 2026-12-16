@@ -48,7 +48,7 @@ class S(unittest.TestCase):
     def piped(self, *args, **env): return subprocess.run([sys.executable, "start.py", *args], cwd=self.d, env=dict(self.env, **env), stdin=subprocess.DEVNULL, capture_output=True, text=True)
     def look(self, path): p = subprocess.run([sys.executable, "-c", LOOK, path], cwd=self.d, env=self.env, capture_output=True, text=True); self.assertEqual(p.returncode, 0, p.stderr); return json.loads(p.stdout)
     def opened(self): return len(Path(self.log).read_text().split()) if os.path.exists(self.log) else 0
-    def runs(self): return [json.loads(l) for l in Path(self.argv).read_text().splitlines()] if os.path.exists(self.argv) else []
+    def runs(self, cmd="run"): return [x for x in map(json.loads, Path(self.argv).read_text().splitlines()) if cmd in x[0]] if os.path.exists(self.argv) else []
     def ledger(self, name, *rows):
         """A ledger with one attempt (line, state) per row, made by floponce itself."""
         subprocess.run([sys.executable, base.TOOL, "--db", os.path.join(self.d, name), "status"], capture_output=True, check=True); c = sqlite3.connect(os.path.join(self.d, name))
@@ -128,8 +128,8 @@ class S(unittest.TestCase):
         self.assertEqual([float(default(o)) for o in ("--cap", "--max-flop", "--tries")], [20, 2, 3]); self.assertIn("(sessions, 20 by default) and `--max-flop` (FLOP per session, 2 by default)", readme)
     def test_held_lines_stay_held(self):
         i = self.ids("unattended")[0]; self.ledger("unattended.db", *[(x, "unknown") for x in self.ids("unattended")])
-        rc, out = self.start([], "unattended"); self.assertEqual((rc, self.runs(), self.opened()), (0, [], 0)); self.assertIn("Held, so that nothing is paid twice", out)
-        cmd = next(l for l in out.splitlines() if "--settled" in l).split(": ", 1)[1].split("   (")[0]; self.assertIn("--registry work.db", cmd)
+        rc, out = self.start([], "unattended"); self.assertEqual((rc, self.runs(), self.opened()), (0, [], 0)); self.assertIn("Held, so that nothing is paid twice", out); (asked, *_), = self.runs("check"); self.assertEqual(asked[asked.index("--registry") + 1], "work.db")      # once, about this ledger
+        cmd = next(l for l in out.splitlines() if "Or decide: " in l).split(": ", 1)[1].split("   (")[0]; self.assertIn("--registry work.db", cmd)
         p = subprocess.run([sys.executable, *shlex.split(cmd)[1:]], cwd=self.d, env=self.env, capture_output=True, text=True); self.assertIn(f"1 attempt(s) of {i} marked settled", p.stdout)
     def test_an_unreadable_ledger_never_runs(self):
         for name, db in (("batch", "batch.db"), ("jobs.jsonl", "floponce.db"), ("unattended", "work.db")):

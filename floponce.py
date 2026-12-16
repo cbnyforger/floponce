@@ -8,11 +8,12 @@
     floponce.py status [--db floponce.db]
     floponce.py render --out results.md      # accepted replies as a markdown page
     floponce.py export --out results.jsonl   # every line with its outcome
+    floponce.py check                        # free: asks the chain how the held lines ended
     floponce.py resolve <line-id> --settled | --retry   # after you checked an 'unknown' channel yourself
 
 Every session goes through the official FLOP CLI (`npx @flop-labs/cli session run --via offer`), paid from YOUR wallet,
 at the matching signed offer's minimum escrow. The ledger (SQLite) is written before each open, so a crash or a restart
-can never open a line twice: a line with a settled session is done, a line whose outcome is unknown waits for you.
+can never pay a line twice: a line with a settled session is done, a line whose outcome is unknown is held until the chain shows it.
 Python 3.10+, standard library only (Rich, if installed, draws a nicer live view); Node.js >= 22 for the CLI.
 """
 import argparse, atexit, collections, fcntl, json, math, os, random, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
@@ -28,6 +29,7 @@ DEFAULT_RPC = "https://testnet.flop.network"
 EXPLORER = "https://testnet.flopscan.io"                    # the public block explorer: links to a session's page
 LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session when the run asks it for the channel, until it knows
 CHECK, GRACE, AGAIN = 30, 60, 15                           # s between two looks at that channel; from a miner's giving up to the second look; before asking again if it was paid
+RECHECK = 300                                              # s between two looks, during a run, at how the held sessions ended
 ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
 FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
@@ -60,9 +62,11 @@ def strip_think(s): return re.sub(r"(?s)<think>.*?</think>", "", s or "").strip(
 
 # ---------- ledger ----------
 # Outcome columns added in 0.2 (NULL in older rows): when the CLI exited, what its result JSON said, the planned compute,
-# and why a settled reply was not accepted for the page (NULL = accepted).
+# and why a settled reply was not accepted for the page (NULL = accepted). Later ones: 1 if the channel is surely this attempt's
+# (NULL: not known), its work key in the registry, and when the chain showed how a held session ended.
 NEW_COLS = (("end_ts", "INTEGER"), ("completion_tokens", "INTEGER"), ("finish_reason", "TEXT"), ("cooperative", "INTEGER"),
-            ("verified_turns", "INTEGER"), ("planned_gn", "INTEGER"), ("reply_note", "TEXT"))
+            ("verified_turns", "INTEGER"), ("planned_gn", "INTEGER"), ("reply_note", "TEXT"),
+            ("sure", "INTEGER"), ("key", "TEXT"), ("chain_ts", "INTEGER"))
 # One overwritten row (id 1) that `watch` reads: what the run is doing now. Advisory only, never the money record, and it
 # never holds the keystore path, the password variable, the jobs path or argv.
 STATUS_COLS = ("pid INTEGER, started_ts INTEGER, updated_ts INTEGER, phase TEXT, line TEXT, miner TEXT, escrow REAL, pool INTEGER, "
@@ -85,7 +89,8 @@ def db(path):
     c.execute("CREATE INDEX IF NOT EXISTS attempts_line ON attempts(line)")
     return c
 # attempt states: opening (written before the CLI starts) -> settled | noffer (nothing opened) | failed (no channel)
-#                 | unknown (a channel may exist; never retried until `resolve`)
+#                 | unknown (a channel may exist; never retried until `resolve`, or until the chain shows how it ended: settled | refunded)
+NO_TRY = ("noffer", "refunded")                            # these don't use up one of --tries
 def line_state(c, lid):
     rows = c.execute("SELECT state, miner FROM attempts WHERE line=?", (lid,)).fetchall()
     st = {r[0] for r in rows}
@@ -119,6 +124,7 @@ def claim(r, key, line):
 def settle_key(r, key, state):
     if state == "settled": r.execute("UPDATE work SET state='settled', ts=? WHERE key=?", (now(), key))
     elif state == "unknown": r.execute("UPDATE work SET state='unknown', ts=? WHERE key=?", (now(), key))
+    elif state == "refunded": r.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state='unknown'", (key,))
     else: r.execute("DELETE FROM work WHERE key=? AND tool='floponce' AND state='opening'", (key,))   # nothing paid: free it
 
 # ---------- offers ----------
@@ -213,14 +219,17 @@ def channels(miner, until, offset=0):
     return [x for x in rows if x.get("miner") == miner and isinstance(x.get("openedAt"), (int, float))]
 PAGE = 50                                                  # the events of one channel to ask for; the longest seen had 16
 def fate(channel):
-    """What became of a channel, by its events on the chain -> ("open" | "gave up" | "paid", the transaction that paid it). An error if the
-    explorer doesn't know. Only what is final counts as paid or given up, and evidence of work, final or not, means that the miner is at it. A full page can
+    """What became of a channel, by its events on the chain -> ("open" | "gave up" | "paid" | "refunded", the transaction of the last two). An
+    error if the explorer doesn't know. Refunded means the whole escrow. Only what is final counts as paid, refunded or given up, and evidence of work, final or not, means that the miner is at it. A full page can
     hide that evidence, so it never counts as given up."""
     until = time.monotonic() + ASK; rows = within(ASK, lambda: explorer(f"/{channel}/events?limit={PAGE}", until)); full = len(rows) >= PAGE
     rows = [(x["event"].split(".")[-1], x.get("observationHead") == "finalized", x) for x in rows if x["data"].get("channelId") == channel]
     final = {e: x for e, done, x in rows if done}; seen = {e for e, *_ in rows}
     if "ChannelOpened" not in seen: raise LookupError(channel)
-    if "Settled" in final: return "paid", str(final["Settled"].get("extrinsicHash") or "")
+    tx = lambda e: str(final[e].get("extrinsicHash") or ""); flop = lambda x, k: re.sub(r"\D", "", str(x["data"].get(k) or ""))
+    if "Settled" in final: return "paid", tx("Settled")
+    if "TimedOutRefunded" in final and "ChannelOpened" in final and 0 < int(flop(final["ChannelOpened"], "escrow") or 0) == int(flop(final["TimedOutRefunded"], "refunded") or 0):
+        return "refunded", tx("TimedOutRefunded")
     return "gave up" if "CapacityReservationDropped" in final and not full and not seen & {"SessionEvidenceRegistered", "Settled"} else "open", None
 def paid_by(channel):
     """The transaction that paid a session whose CLI ended without saying so ("" if it has no hash), or None: not paid, or no answer."""
@@ -228,7 +237,7 @@ def paid_by(channel):
         time.sleep(wait)
         try:
             state, tx = fate(channel)
-            if state != "open": return tx
+            if state != "open": return tx if state == "paid" else None
         except Exception: pass
     return None
 class Lookup:
@@ -277,7 +286,7 @@ class Lookup:
                 mine = [(x["openedAt"], x["channelId"]) for x in rows if x.get("agent") == self.me and channel_url(x.get("channelId"))
                         and x["channelId"] not in others and x["openedAt"] >= self.since * 1000]
                 if not mine or time.monotonic() > until: return False
-                if not c.execute("UPDATE attempts SET channel=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], self.aid)).rowcount: return False      # a later one is another open
+                if not c.execute("UPDATE attempts SET channel=?, sure=? WHERE id=? AND state='opening' AND channel IS NULL", (min(mine)[1], 1 if len(mine) == 1 else None, self.aid)).rowcount: return False      # a later one is another open
                 self.channel = mine[0][1] if len(mine) == 1 else None      # two opens at once: which one is ours is not sure enough to stop the CLI
                 return True
             finally: c.close()
@@ -291,6 +300,43 @@ class Lookup:
 
 GAVE_UP = "the miner gave up this session before it did any work; its escrow stays locked until its refund is claimed"
 NO_REPLY = "paid on the chain, but no reply received"
+REFUNDED = "refunded on the chain: nothing was paid, the line may run again"
+def held(c, line=None):
+    """The attempts whose outcome is unknown, of one line or of the whole ledger."""
+    return [dict(zip(("id", "line", "state", "channel", "sure", "key", "escrow"), r)) for r in c.execute(
+        "SELECT id, line, state, channel, sure, key, escrow FROM attempts WHERE state IN ('unknown','opening') AND (? IS NULL OR line=?) ORDER BY id", (line, line))]
+def ended(c, reg, x):
+    """Ask the chain how the session of a held attempt ended, and move its line on if that is final: paid is done, refunded may run
+    again. -> what fate() says, or None if the channel isn't surely this attempt's: then only `resolve` can say. An error: no answer.
+    The registry comes first, so a crash in between can leave a line held, but never free to be paid twice."""
+    if not x["sure"] or not channel_url(x["channel"]): return None
+    state, tx = fate(x["channel"]); new = {"paid": "settled", "refunded": "refunded"}.get(state)
+    if new and reg is not None and x["key"]:
+        if x["state"] == "opening": settle_key(reg, x["key"], "unknown")      # the run died before it could say so
+        settle_key(reg, x["key"], new)
+    if new: c.execute("UPDATE attempts SET state=?, settle_tx=?, detail=?, chain_ts=? WHERE id=? AND state=?", (new, tx or None, NO_REPLY if state == "paid" else REFUNDED, now(), x["id"], x["state"]))
+    elif state == "gave up": c.execute("UPDATE attempts SET detail=? WHERE id=? AND state='unknown'", (GAVE_UP, x["id"]))
+    return state
+class Recheck:
+    """Asks every RECHECK s, while a run goes on, how the held sessions of its ledger ended. It leaves alone the attempt that the run is
+    still busy with (st["own"]). A question without an answer changes nothing, and after three of them it waits for the next time."""
+    def __init__(self, a, st):
+        self.a, self.st, self.over = a, st, threading.Event()
+        try: threading.Thread(target=self.run, daemon=True).start()
+        except Exception: pass                             # the run goes on without it
+    def run(self):
+        while not self.over.wait(RECHECK):
+            c = reg = None; misses = 0
+            try:
+                c = sqlite3.connect(self.a.db, isolation_level=None, timeout=5); reg = registry(self.a.registry) if self.a.registry else None
+                for x in held(c):
+                    if self.over.is_set() or misses == 3: break
+                    if x["state"] == "opening" or x["id"] == self.st["own"]: continue
+                    try: ended(c, reg, x)
+                    except LookupError: pass               # an answer, but not about this channel
+                    except Exception: misses += 1
+            except Exception: pass
+            finally: [f.close() for f in (c, reg) if f]
 def run_session(a, o, prompt, max_tokens, gone=None):
     cmd = (a.cli.split() if a.cli else ["npx", "-y", f"@flop-labs/cli@{CLI_VERSION}"]) + \
           ["--network", "testnet", "--keystore", a.keystore] + (["--password-env", a.password_env] if a.password_env else []) + \
@@ -516,7 +562,8 @@ def cmd_run(a):
     reg = registry(a.registry) if a.registry else None
     me = None if a.no_explorer or a.dry_run else own_address(a.keystore)
     status_begin(c, a, verdicts)
-    st = {"stop": "end of the job file", "line": None}    # the stop reason, and the line whose session is running
+    st = {"stop": "end of the job file", "line": None, "own": None}      # the stop reason, the line whose session is running, and its attempt until all about it is stored
+    asks = 0 if a.no_explorer or a.dry_run else 3; again = None      # questions about held lines that may fail before the run stops asking
     def stop(msg): log(msg, in_view=True); st["stop"] = msg
     lock = WalletLock(a.wallet_lock) if a.wallet_lock and not a.dry_run else None
     for s in (signal.SIGHUP, signal.SIGTERM):              # a closed terminal or a kill: stop the CLI, then free the wallet (not under nohup)
@@ -533,13 +580,24 @@ def cmd_run(a):
             except Exception as e:
                 keys.__exit__(); sys.stdout = real; real.write("\x1b[?25h")
                 print(f"floponce: live view unavailable ({type(e).__name__}); running without it", file=sys.stderr)
+        if asks: again = Recheck(a, st)
         for j in todo:
+            first = True
             while True:
                 state, rows = line_state(c, j["id"])
+                if state == "hold" and first and asks:     # held by an earlier run: the chain may know by now
+                    note(c, phase="between", line=j["id"], miner=None, escrow=None, note="held: asking the chain how its session ended")
+                    for x in held(c, j["id"]):
+                        try:
+                            if ended(c, reg, x) == "refunded": log(f"{j['id']}: {REFUNDED}", in_view=True)
+                        except LookupError: pass
+                        except Exception: asks -= 1
+                    state, rows = line_state(c, j["id"])
+                first = False
                 if state != "open":
                     msg = 'done' if state == 'done' else 'held (outcome unknown; see status)'
                     log(f"{j['id']}: {msg}", in_view=True); note(c, phase="between", line=j["id"], miner=None, escrow=None, note=msg); break
-                tries = sum(1 for r in rows if r[0] not in ("noffer",))
+                tries = sum(1 for r in rows if r[0] not in NO_TRY)
                 if tries >= a.tries:
                     log(f"{j['id']}: {tries} tries used, giving up", in_view=True)
                     note(c, phase="between", line=j["id"], miner=None, escrow=None, note=f"{tries} tries used, giving up"); break
@@ -581,16 +639,16 @@ def cmd_run(a):
                     c.execute("ROLLBACK"); log(f"{j['id']}: work key {j['key']} already claimed in the registry: skipped")
                     note(c, note="work key already claimed in the registry: skipped"); break
                 try:
-                    aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars, planned_gn) "
-                                    "VALUES(?,?,?,?,?,?,?,?,?)", (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"],
-                                                                  "opening", len(j["prompt"]), math.ceil(planned_gn(a, j)))).lastrowid
+                    aid = c.execute("INSERT INTO attempts(line, ts, miner, model, escrow, indexer, state, prompt_chars, planned_gn, key) "
+                                    "VALUES(?,?,?,?,?,?,?,?,?,?)", (j["id"], now(), o["miner"], o["model"], o["escrow"], o["indexer"],
+                                                                  "opening", len(j["prompt"]), math.ceil(planned_gn(a, j)), j["key"] if claimed else None)).lastrowid
                     c.execute("COMMIT")
                 except BaseException:      # the CLI was never started, so nothing can have been paid: free the key this run just claimed
                     try: c.execute("ROLLBACK")
                     except sqlite3.Error: pass
                     if claimed: settle_key(reg, j["key"], "failed")
                     raise
-                st["line"] = j["id"]
+                st["line"], st["own"] = j["id"], aid
                 log(f"{j['id']} -> {o['miner'][:8]} {o['model']} escrow {o['escrow']:g} FLOP", in_view=True)
                 note(c, phase="in_session", miner=o["miner"][:8], escrow=o["escrow"], chain=None, typical=typical(st, o["miner"]),
                      note=f"opened on {o['miner'][:8]}, escrow cap {o['escrow']:g}, {len(pool)} eligible")
@@ -605,9 +663,9 @@ def cmd_run(a):
                     c.execute("BEGIN IMMEDIATE"); seen = c.execute("SELECT channel FROM attempts WHERE id=?", (aid,)).fetchone()[0]      # by the explorer
                     if lost and seen: r = dict(state="unknown", detail=f"the CLI named no channel, but the explorer shows one: {r.get('detail')}"[:300])
                     c.execute("UPDATE attempts SET state=?, channel=?, settle_tx=?, reply=?, detail=?, end_ts=?, completion_tokens=?, "
-                              "finish_reason=?, cooperative=?, verified_turns=?, reply_note=? WHERE id=?",
+                              "finish_reason=?, cooperative=?, verified_turns=?, reply_note=?, sure=coalesce(?, sure) WHERE id=?",
                               (r["state"], r.get("channel") or (seen if r["state"] != "noffer" else None), r.get("settle_tx"), r.get("reply"), r.get("detail"), end, r.get("completion_tokens"),
-                               r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, aid))
+                               r.get("finish_reason"), r.get("cooperative"), r.get("verified_turns"), why, 1 if r.get("channel") else None, aid))
                 ch = r.get("channel") or look.channel          # (not one that may be another program's)
                 if r["state"] == "unknown" and me and channel_url(ch):      # stored as held first: whatever stops this question, the line can't run again
                     note(c, phase="between", note="asking the explorer whether this session was paid"); tx = paid_by(ch)
@@ -615,6 +673,7 @@ def cmd_run(a):
                         r = dict(state="settled", detail=NO_REPLY); c.execute("UPDATE attempts SET state='settled', settle_tx=?, detail=? WHERE id=? AND state='unknown'", (tx or None, NO_REPLY, aid))
                 st["line"] = None
                 if reg is not None and j.get("key"): settle_key(reg, j["key"], r["state"])
+                st["own"] = None
                 log(f"{j['id']}: {r['state']} {r.get('detail', '')[:120]}", in_view=r["state"] == "settled")
                 note(c, phase="between", note=f"{r['state']}: {r.get('detail', '')[:120]}")
                 if r["state"] == "settled":
@@ -628,10 +687,11 @@ def cmd_run(a):
             time.sleep(a.gap)
     except BaseException as e:
         st["stop"] = ("interrupted (Ctrl-C)" if isinstance(e, KeyboardInterrupt) else f"stopped by {type(e).__name__}") + \
-                     (f"; {st['line']} is HELD until resolve" if st["line"] else "")
+                     (f"; {st['line']} is HELD until the chain shows how it ended" if st["line"] else "")
         if isinstance(e, KeyboardInterrupt): raise KeyboardInterrupt(st["stop"] + ("" if st["line"] else "; nothing was in session")) from None
         raise
     finally:
+        if again: again.over.set()
         if lock: lock.release()
         note(c, phase="stopped", stop_reason=st["stop"])
         keys.__exit__()
@@ -661,7 +721,27 @@ def cmd_status(a):
     print(f"distinct miners {n}")
     for lid, ch, d in c.execute("SELECT line, channel, detail FROM attempts WHERE state IN ('unknown','opening')"):
         url = channel_url(ch)
-        print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Check it (`flop channel ...`{f' or {url}' if url else ''}), then `resolve {lid} --settled|--retry`")
+        print(f"HELD {lid}: channel {ch or '?'}: {d or 'run interrupted'}. Ask the chain with `check`, or look yourself (`flop channel ...`{f' or {url}' if url else ''}), then `resolve {lid} --settled|--retry`")
+
+def cmd_check(a):
+    """Ask the chain how the held lines ended. Reads public data, opens and pays nothing."""
+    if not os.path.isfile(a.db): sys.exit(f"no ledger at {a.db}: start a run first, or pass --db")
+    lockf = open(a.db + ".lock", "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)      # a session that still runs is not a held one
+    except OSError: sys.exit(f"a run is using {a.db}: it asks about the held lines itself")
+    c = db(a.db); rows = held(c); reg = registry(a.registry) if a.registry else None; n = collections.Counter()
+    if not rows: print("No held lines."); return
+    for x in rows:
+        if reg is None and x["key"]: how = "key"
+        else:
+            try: how = ended(c, reg, x)
+            except Exception: how = "no answer"
+        n[how] += 1; esc = f"{x['escrow'] or 0:g} FLOP"
+        print(f"{x['line']}: " + {"paid": f"PAID, but no reply was received. The line is done.", "refunded": f"REFUNDED: {esc} came back. The next run tries the line again.",
+              "gave up": f"still HELD. The miner gave up; claim the {esc} back, then check again.", "open": "still HELD. Nothing final on the chain yet.",
+              "no answer": "still HELD. The explorer gave no answer; try again.", "key": "still HELD. It has a work key: pass the --registry of its run.",
+              None: f"still HELD. It's not certain which channel was its own; look yourself, then `resolve {x['line']} --settled|--retry`."}[how])
+    print(f"{len(rows)} held: {n['paid']} paid, {n['refunded']} refunded, {len(rows) - n['paid'] - n['refunded']} still held.")
 
 def cmd_resolve(a):
     c = db(a.db); n = c.execute("UPDATE attempts SET state=? WHERE line=? AND state IN ('unknown','opening')",
@@ -771,6 +851,9 @@ def cause(detail): return next((c for p, c in CAUSES if re.search(p, str(detail 
 def span(s):
     """A time in words: 48 s, 4 min, 2.5 h."""
     return f"{max(1, round(s))} s" if s < 59.5 else f"{int(s / 60 + .5)} min" if s < 5400 else f"{int(s / 1800 + .5) / 2:g} h"
+def unanswered(x):
+    """Paid by the word of the chain or of `resolve`, not of the CLI: there is no reply."""
+    return x["state"] == "settled" and (x["detail"] == NO_REPLY or x["end_ts"] is not None and x["detail"] != "settled")
 def insights(att, rs, listed, alive):
     """What the ledger says about the failures, the speed and the time left, a sentence each; none that too few sessions would carry."""
     out = []; tries, phase, cur = rs.get("tries"), rs.get("phase"), rs.get("line") if alive else None; by = {}
@@ -782,7 +865,7 @@ def insights(att, rs, listed, alive):
     paid = [took(x) for x in att if x["state"] == "settled" and x["detail"] == "settled" and took(x) is not None]      # not those that `resolve` settled
     if len(paid) >= 3: out.append(f"Settled in {span(statistics.median(paid))} typical, {span(max(paid))} slowest ({len(paid)} sessions).")
     def over(lid):                                         # this run doesn't open the line again
-        st = [x["state"] for x in by.get(lid, []) if x["state"] != "noffer"]
+        st = [x["state"] for x in by.get(lid, []) if x["state"] not in NO_TRY]
         if lid == cur and phase == "in_session" and "opening" in st: return False
         return bool({"settled", "unknown", "opening"} & set(st) or tries and len(st) >= tries)
     ended = sorted((xs[-1]["end_ts"], sum(map(took, xs))) for lid, xs in by.items() if over(lid) and None not in map(took, xs))[-10:]
@@ -807,8 +890,8 @@ def view(s, mode="watch", keys=None):
     cur = rs.get("line") if alive else None; phase = rs.get("phase")
     out = []
     for i, lid in enumerate(order):
-        xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]
-        r = dict(line=scrub(lid), state="not run", try_=f"{len(real)}/{tries}" if tries else str(len(real)),
+        xs = by.get(lid, []); st = {x["state"] for x in xs}; real = [x for x in xs if x["state"] != "noffer"]; used = sum(x["state"] not in NO_TRY for x in xs)
+        r = dict(line=scrub(lid), state="not run", try_=f"{used}/{tries}" if tries else str(used),
                  miner="–", max="–", took="–", tokens="–", note="", ts=xs[-1]["ts"] if xs else 0, i=i, link=None)
         def use(x, took_to=None):
             end = x["end_ts"] or took_to
@@ -817,9 +900,10 @@ def view(s, mode="watch", keys=None):
                      tokens=str(x["completion_tokens"]) if x["completion_tokens"] is not None else "–", link=channel_url(x.get("channel")))
         if "settled" in st:
             x = [x for x in xs if x["state"] == "settled"][-1]; use(x); r["state"] = "settled"
-            if x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
-            else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted" if x["detail"] == "settled" else "paid, but no reply received"      # the chain or `resolve` says paid, not the CLI
-            if len(real) > 1: r["note"] += f"; {len(real) - 1} earlier tr{'y' if len(real) == 2 else 'ies'} failed"
+            if unanswered(x): r.update(state="paid", note="paid, but no reply received")
+            elif x["end_ts"] is None: r["note"] = "no reply verdict recorded"           # written by floponce 0.1
+            else: r["note"] = "reply NOT accepted: " + scrub(x["reply_note"]) if x["reply_note"] else "reply accepted"
+            if used > 1: r["note"] += f"; {used - 1} earlier tr{'y' if used == 2 else 'ies'} failed"
         elif lid == cur and phase == "in_session" and "opening" in st:
             use([x for x in xs if x["state"] == "opening"][-1], took_to=t_now); r.update(state="in session", note="not settled yet")
         elif "opening" in st or "unknown" in st:
@@ -829,7 +913,8 @@ def view(s, mode="watch", keys=None):
         elif guards.get(lid):
             r.update(state="skipped", try_="–", note=scrub(guards[lid]))
         else:
-            if real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and len(real) >= tries else "") + scrub(real[-1]["detail"]))
+            if real and real[-1]["state"] == "refunded": use(real[-1]); r.update(state="refunded", note="escrow is back; a new run tries again")
+            elif real: use(real[-1]); r.update(state="failed", note=("gave up: " if tries and used >= tries else "") + scrub(real[-1]["detail"]))
             elif xs: use(xs[-1]); r.update(state="refused", miner="–", max="–", took="–", link=None,
                                            note=f"{len(xs)} open{'s' if len(xs) > 1 else ''} refused before a channel (not a try); a new run tries again")
             if lid == cur and phase in ("reading_offers", "waiting_pool", "waiting_fee", "waiting_wallet", "between", "starting"):
@@ -838,9 +923,9 @@ def view(s, mode="watch", keys=None):
     rank = {"in session": 0, "HELD": 1, "next": 2, "waiting": 2, "skipped": 4, "refused": 5, "not run": 5}
     shown = sorted(out, key=lambda r: (rank.get(r["state"], 3), -r["ts"] if rank.get(r["state"], 3) == 3 else r["i"]))
     kinds = [{"next": "not run", "waiting": "not run", "HELD": "held"}.get(r["state"], r["state"]) for r in out]
-    words = [k for k in ("settled", "held", "in session", "failed", "refused", "skipped", "not run") if k in kinds]
+    words = [k for k in ("settled", "paid", "held", "in session", "failed", "refunded", "refused", "skipped", "not run") if k in kinds]
     held = [r["line"] for r in out if r["state"] == "HELD"]; dry = bool(rs.get("dry_run")); fee, mf = rs.get("fee"), rs.get("max_fee")
-    opened = sum(1 for x in att if x["state"] != "noffer"); fin = sum(k in ("settled", "held", "failed") for k in kinds)
+    opened = sum(1 for x in att if x["state"] != "noffer"); fin = sum(k in ("settled", "paid", "held", "failed") for k in kinds)
     runnable = len(out) - kinds.count("skipped")
     v = dict(db=scrub(s["db"]), model=scrub((rs.get("model") or (att[-1]["model"] if att else None) or "–").split("/")[-1]), clock=clock(t_now),
              badge=("DRY RUN: SPENDS NOTHING", "badge") if dry else ("PAID RUN", "warn") if mode == "live" else ("READ-ONLY: SPENDS NOTHING", "badge"),
@@ -869,22 +954,22 @@ def view(s, mode="watch", keys=None):
     v["info"].append(([now_], False))
     if dry: v["info"].append(([("dry run: nothing is opened or paid", "grey")], False))
     if held and not alive:
-        v["info"].append(([("HELD", "AMBER"), (f": {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run skips these lines until you resolve them", "amber")], False))
-    elif alive and not dry: v["info"].append(([("Stopping a session leaves that line ", "grey"), ("HELD", "AMBER"), (" until you resolve it.", "grey")], True))
-    word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused"}; per = {}
+        v["info"].append(([("HELD", "AMBER"), (f": {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}: a new run asks the chain how these lines ended", "amber")], False))
+    elif alive and not dry: v["info"].append(([("Stopping a session leaves that line ", "grey"), ("HELD", "AMBER"), (" until the chain shows how it ended.", "grey")], True))
+    word = {"settled": "settled", "failed": "failed", "unknown": "held", "noffer": "refused", "refunded": "refunded"}; per = {}
     for x in reversed(att[-40:]):
-        m = scrub(x["miner"] or "–")[:8]; w = word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
+        m = scrub(x["miner"] or "–")[:8]; w = "paid" if unanswered(x) else word.get(x["state"]) or ("in session" if x["line"] == cur and phase == "in_session" else "held")
         per.setdefault(m, {}); per[m][w] = per[m].get(w, 0) + 1
     v["miners"] = [(m, " ".join(f"{k} {w}" for w, k in d.items())) for m, d in list(per.items())[:6]]
     ev = []; cleared, top, running = keys and keys.mark or (None, -1, ())
     for x in att[-12:]:
         if x["id"] > top: ev.append((x["ts"] or 0, x["id"], 0, x["line"], f"opened on {scrub(x['miner'] or '–')[:8]}, escrow cap {x['escrow'] or 0:.1f}"))
-        if x["state"] != "opening" and (x["id"] > top or x["id"] in running):
+        if x["state"] != "opening" and (x["id"] > top or x["id"] in running or (x.get("chain_ts") or 0) > (cleared or 0)):
             d = scrub(x["detail"])[:90]
-            txt = {"settled": "settled" + (", no reply received" if x["detail"] != "settled" else "") + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
+            txt = {"settled": ("paid" if unanswered(x) else "settled") + (", no reply received" if x["detail"] != "settled" else "") + (f", {x['completion_tokens']} tokens" if x["completion_tokens"] is not None else "") +
                               (f", finish {scrub(x['finish_reason'])}" if x["finish_reason"] else ""),
-                   "failed": f"failed: {d}", "unknown": "held, the miner gave up before any work" if x["detail"] == GAVE_UP else f"unknown: {d}", "noffer": f"refused before a channel: {d}"}.get(x["state"], scrub(x["state"]))
-            ev.append((x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
+                   "failed": f"failed: {d}", "unknown": "held, the miner gave up before any work" if x["detail"] == GAVE_UP else f"unknown: {d}", "noffer": f"refused before a channel: {d}", "refunded": "refunded, the escrow came back"}.get(x["state"], scrub(x["state"]))
+            ev.append((x.get("chain_ts") or x["end_ts"] or x["ts"] or 0, x["id"], 1, x["line"], txt))
     ev.sort(reverse=True)
     v["log"] = [(clock(t), scrub(l), txt) for t, _, _, l, txt in ev[:5]]     # what the run does now is in INFO
     v["log_cleared"] = clock(cleared) if cleared else None                   # when c hid the entries up to then, on this screen only
@@ -899,10 +984,10 @@ def view(s, mode="watch", keys=None):
 
 LOGO_O = BORDER = "cyan"                                   # the o's in the name and every border, divider and connector: one colour
 STATE = {"in session": "CYAN", "next": "cyan", "waiting": "amber", "HELD": "AMBER", "held": "amber", "failed": "red", "refused": "red",
-         "settled": "", "skipped": "grey", "not run": "grey", "used": "", "current": "cyan", "left": "grey"}        # the last three: time tiles
+         "paid": "cyan", "refunded": "grey", "settled": "", "skipped": "grey", "not run": "grey", "used": "", "current": "cyan", "left": "grey"}        # the last three: time tiles
 def shown(t): return t.replace("not run", "queued")        # the screen's word for a line that has not run yet; view() keeps its key
 def mark(k):
-    if k in ("not run", "next", "waiting", "refused", "skipped", "left"): return ("□", "tile" if STATE[k] == "grey" else STATE[k])
+    if k in ("not run", "next", "waiting", "refused", "refunded", "skipped", "left"): return ("□", "tile" if STATE[k] == "grey" else STATE[k])
     return ("■", STATE[k].lower())
 def time_tiles(used, limit, n):
     """n tiles, a space apart: the time used, the current one, the time left. At or past the limit every tile is used."""
@@ -1352,6 +1437,8 @@ def main():
     m.add_argument("--model", default="qwen/qwen3-14b"); m.add_argument("--max-flop", type=float, default=2.0, help="highest offer minimum"); m.add_argument("--duration", type=int, default=1200)
     m.add_argument("--indexer", action="append"); m.add_argument("--exclude", action="append", help="file of miner addresses to leave out")
     sp.add_parser("status")
+    k = sp.add_parser("check", help="free: ask the chain how the held lines ended; paid ones are done, refunded ones may run again")
+    k.add_argument("--registry", help="the work registry of the run, so that its keys follow")
     w = sp.add_parser("watch", help="read-only live view of a ledger; no network, spends nothing")
     w.add_argument("--db", default=argparse.SUPPRESS, help="ledger to watch (default floponce.db)")
     w.add_argument("--plain", action="store_true", help="the built-in view even if Rich is installed")
@@ -1367,7 +1454,7 @@ def main():
         path = argv[1] if len(argv) == 2 else argv[0][5:] if argv else "floponce.db"
         if sys.stdout.isatty() and os.path.isfile(path): return cmd_watch(argparse.Namespace(db=path, plain=False, once=False))
     a = ap.parse_args()                                    # otherwise: usage on stderr, exit 2, no file created
-    {"run": cmd_run, "miners": cmd_miners, "status": cmd_status, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
+    {"run": cmd_run, "miners": cmd_miners, "status": cmd_status, "check": cmd_check, "resolve": cmd_resolve, "render": cmd_render, "export": cmd_export, "watch": cmd_watch}[a.cmd](a)
 
 if __name__ == "__main__":
     try: main()

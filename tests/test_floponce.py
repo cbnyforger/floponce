@@ -266,8 +266,8 @@ class T(unittest.TestCase):
         import signal
         p = self.start_sleeping_run(); p.send_signal(signal.SIGINT); out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 130); self.assertNotIn("Traceback", err)
-        self.assertIn("floponce: interrupted (Ctrl-C); l0 is HELD until resolve", err)
-        s = self.status_row(); self.assertEqual(s["phase"], "stopped"); self.assertEqual(s["stop_reason"], "interrupted (Ctrl-C); l0 is HELD until resolve")
+        self.assertIn("floponce: interrupted (Ctrl-C); l0 is HELD until the chain shows how it ended", err)
+        s = self.status_row(); self.assertEqual(s["phase"], "stopped"); self.assertEqual(s["stop_reason"], "interrupted (Ctrl-C); l0 is HELD until the chain shows how it ended")
         self.assertEqual(self.states(), [("l0", "opening")])          # held, not failed: a new run won't reopen it
     def test_kill_leaves_the_status_unstopped(self):
         p = self.start_sleeping_run(); p.kill(); p.communicate(timeout=20)
@@ -289,7 +289,7 @@ class T(unittest.TestCase):
         self.assertEqual(p.returncode, 0); self.assertEqual(out.count("READ-ONLY: SPENDS NOTHING"), 1)
         for label in ("DONE: end of the job file", "3.0 FLOP", "SETTLED MAX adds the offer minimums. It is not the bill.", "4/20 opened", "CAP counts failed and held lines. A refusal does not.",
                       "RECENT MINERS  one session at a time, not parallel lanes", "LOG  from the ledger", "reply accepted", "3 settled, 1 held",
-                      "HELD: l9: a new run skips these lines until you resolve them", "skipped", "5MinerHe"):
+                      "HELD: l9: a new run asks the chain how these lines ended", "skipped", "5MinerHe"):
             self.assertIn(label, out)
         for secret in ("k.json", "FAKE_PW", self.d, "5MinerHeldFixture", "\x1b["): self.assertNotIn(secret, out)
         self.assertEqual(self.ledger_bytes(), before); self.assertFalse(os.path.exists(self.db + ".lock") and os.path.getsize(self.db + ".lock"))
@@ -310,7 +310,7 @@ class T(unittest.TestCase):
     def test_stale_run_is_the_loudest_line(self):
         p = self.start_sleeping_run(); p.kill(); p.communicate(timeout=20)
         out = self.tool("watch", "--db", self.db).stdout
-        self.assertIn("STALE: the run (pid", out); self.assertIn("HELD: l0: a new run skips these lines until you resolve them", out)
+        self.assertIn("STALE: the run (pid", out); self.assertIn("HELD: l0: a new run asks the chain how these lines ended", out)
     def test_watch_shows_a_live_session(self):
         p = self.start_sleeping_run()
         try: out = self.tool("watch", "--db", self.db).stdout
@@ -356,7 +356,7 @@ class T(unittest.TestCase):
         for extra in (("--plain",), ()):                             # the stdlib view, then Rich if it is installed
             self.one_line(); [os.remove(f) for f in (self.db, self.db + "-wal", self.db + "-shm") if os.path.exists(f)]
             rc, out = self.live_run("sleep", *extra, keys=b"\x03", when=self.in_session)
-            self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertIn("DONE: interrupted (Ctrl-C); l0 is HELD until resolve", out)
+            self.assertEqual(rc, 130); self.assertNotIn("Traceback", out); self.assertIn("DONE: interrupted (Ctrl-C); l0 is HELD until the chain shows how it ended", out)
             self.assertEqual(self.states(), [("l0", "opening")]); self.assertEqual(self.status_row()["phase"], "stopped")
 
     # ---------- --wallet-lock: one wallet shared with other tools ----------
@@ -618,20 +618,20 @@ class Explorer(http.server.BaseHTTPRequestHandler):
     def events(self):
         """The events of one channel: what `fates` says for this question, and for every one after the last."""
         x = self.server; x.events.append((time.monotonic(), self.path)); how = (x.fates or ["open"])[min(len(x.events), len(x.fates or [1])) - 1]; ch = self.path.split("/")[3]
-        row = lambda e, final=True, ch=ch: dict(event="computeChannel." + e, observationHead="finalized" if final else "best", extrinsicHash="0xpaid", data=dict(channelId=ch))
+        row = lambda e, final=True, ch=ch: dict(event="computeChannel." + e, observationHead="finalized" if final else "best", extrinsicHash="0xpaid", data=dict(channelId=ch, **({"escrow": "700,000"} if e == "ChannelOpened" else {"refunded": "300,000" if how == "part" else "700,000"} if e == "TimedOutRefunded" else {})))
         rows = [row("ChannelOpened"), *(row(w.rstrip("~"), not w.endswith("~")) for w in how.split("+") if w in self.WORDS for w in [self.WORDS[w]])]
         if how == "stranger": rows = [row("ChannelOpened"), row("CapacityReservationDropped", ch="0x" + "7" * 64)]
         if how == "full": rows = [row("ChannelOpened"), row("CapacityReservationDropped")] + [row("Other")] * 48     # a page that can hide the evidence
         if how == "nothing": rows = []
         try: self.send_response(503 if how == "down" else 200); self.end_headers(); self.wfile.write(b"<html>" if how == "garbage" else json.dumps({"data": [None] if how == "odd" else rows}).encode())
         except OSError: pass
-    WORDS = dict(drop="CapacityReservationDropped", best="CapacityReservationDropped~", work="SessionEvidenceRegistered", work_="SessionEvidenceRegistered~", paid="Settled", paid_="Settled~")
+    WORDS = dict(drop="CapacityReservationDropped", best="CapacityReservationDropped~", back="TimedOutRefunded", back_="TimedOutRefunded~", part="TimedOutRefunded", work="SessionEvidenceRegistered", work_="SessionEvidenceRegistered~", paid="Settled", paid_="Settled~")
     def log_message(self, *a): pass
 
 # `run` with another explorer, its questions after .1 s, and a time limit of a few seconds for the CLI
 EXPLORED = """import importlib.util, random, sys
 s = importlib.util.spec_from_file_location("floponce", sys.argv[1]); f = importlib.util.module_from_spec(s); s.loader.exec_module(f); random.seed(7)
-f.EXPLORER, f.LOOK_AT, f.ASK, f.LAST_LOOK, limit, run = sys.argv[2], (.1,), 1.6, 2, float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _, *gone: run(cmd, limit, *gone); f.CHECK, f.GRACE, f.AGAIN = .2, .6, .3
+f.EXPLORER, f.LOOK_AT, f.ASK, f.LAST_LOOK, limit, run = sys.argv[2], (.1,), 1.6, 2, float(sys.argv[3]), f.run_cli; f.run_cli = lambda cmd, _, *gone: run(cmd, limit, *gone); f.CHECK, f.GRACE, f.AGAIN = .2, .6, .3; import os; f.RECHECK = float(os.environ.get("RECHECK", 300))
 sys.argv = sys.argv[3:]; f.main()"""
 class E(unittest.TestCase):
     """The channel of the session that runs, from the block explorer."""
@@ -649,10 +649,10 @@ class E(unittest.TestCase):
         self.d = tempfile.mkdtemp(); self.db, self.log, self.jobs, self.reg, self.key = (os.path.join(self.d, x) for x in ("l.db", "calls", "jobs.jsonl", "reg.db", "key.json"))
         Path(self.d, "cli").write_text(FAKE); Path(self.jobs).write_text(json.dumps({"id": "l0", "key": "k#1", "prompt": "Summarise: " + "text " * 100}) + "\n")
         Path(self.key).write_text(json.dumps({"address": ME, "encoded": "SECRET", "meta": {}}))
-    def start(self, mode="ok", *extra, wait=.5, limit=20, url=None):
+    def start(self, mode="ok", *extra, wait=.5, limit=20, url=None, recheck=300):
         return subprocess.Popen([sys.executable, "-c", EXPLORED, TOOL, url or self.url, str(limit), "--db", self.db, "run", self.jobs, "--keystore", self.key, "--cli", f"{sys.executable} {self.d}/cli",
                                  "--indexer", self.ix, "--rpc", "http://127.0.0.1:9", "--gap", "0", "--wait", "0", "--max-waits", "0", "--max-misses", "2", "--registry", self.reg, *extra],
-                                env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log, FAKE_WAIT=str(wait)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log, FAKE_WAIT=str(wait), RECHECK=str(recheck)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     def run_(self, *a, **k):
         p = self.start(*a, **k); out, err = p.communicate(timeout=30); self.assertNotIn("Traceback", err); self.assertNotIn(ME, out + err)
         return p.returncode, re.sub(r"(?m)^\d\d:\d\d:\d\d ", "", out), err
@@ -710,18 +710,63 @@ class E(unittest.TestCase):
         ch = "0x" + "9" * 64; paid = [("settled", ch, "0xpaid", None, "paid on the chain, but no reply received")]; what = "state, channel, settle_tx, reply, detail"
         for fates, n in ((["paid"], 1), (["open", "paid"], 2), (["down", "paid"], 2), (["paid_", "work+paid"], 2)):
             self.setUp(); self.ex.fates = fates; rc, out, _ = self.run_("errchannel", wait=0); self.assertEqual((rc, self.rows(what=what), self.rows(self.reg, "state"), len(self.ex.events)), (0, paid, [("settled",)], n), fates)
-            self.run_("ok"); self.assertEqual(len(self.calls()), 1); self.assertNotIn("HELD", self.tool("status")); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertIn("settled   no reply received", re.sub(" {3,}", "   ", self.tool("watch", "--once")))
+            self.run_("ok"); self.assertEqual(len(self.calls()), 1); self.assertNotIn("HELD", self.tool("status")); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertIn("paid   no reply received", re.sub(" {3,}", "   ", self.tool("watch", "--once")))
         for fates, n in ((["open"], 2), (["paid_"], 2), (["down"], 2), (["garbage"], 2), (["drop"], 1), (["stranger"], 2)):
             self.setUp(); self.ex.fates = fates; self.run_("errchannel", wait=0); self.assertEqual((self.rows(), self.rows(self.reg, "state"), len(self.ex.events)), ([("unknown", ch)], [("unknown",)], n), fates)
             self.run_("ok"); self.assertEqual(len(self.calls()), 1)
             if fates == ["open"]: self.tool("resolve", "l0", "--settled", "--registry", self.reg); self.assertIn("paid, but no reply received", self.tool("watch", "--once")); self.assertNotIn("reply accepted", self.tool("watch", "--once"))      # by hand: the same
         self.setUp(); self.ex.fates = ["paid"]; self.run_("errchannel", "--no-explorer", wait=0); self.assertEqual((self.rows(), self.ex.events), ([("unknown", ch)], []))
+    CH = "0x" + "9" * 64
+    def hold(self, mode="errchannel", *extra, **k):
+        self.setUp(); self.ex.fates = ["open"]; self.run_(mode, *extra, wait=0, **k); self.assertEqual(self.rows()[0][0], "unknown"); self.ex.events.clear()
+    def test_the_next_run_asks_how_a_held_line_ended(self):
+        """Paid: done. The whole escrow back: it runs again, also with one try. All else, and no answer: it stays held."""
+        for fates, state, keys, calls in ((["paid"], ["settled"], "settled", 1), (["back"], ["refunded", "settled"], "settled", 2), (["back_"], ["unknown"], "unknown", 1), (["part"], ["unknown"], "unknown", 1), (["paid_"], ["unknown"], "unknown", 1),
+                                          (["open"], ["unknown"], "unknown", 1), (["drop"], ["unknown"], "unknown", 1), (["down"], ["unknown"], "unknown", 1), (["garbage"], ["unknown"], "unknown", 1), (["stranger"], ["unknown"], "unknown", 1), (["nothing"], ["unknown"], "unknown", 1)):
+            self.hold(); self.ex.fates = fates; rc, out, _ = self.run_("ok", "--tries", "1", wait=0); self.assertEqual((rc, [s for s, _ in self.rows()], self.rows(self.reg, "key, state"), len(self.calls())), (0, state, [("k#1", keys)], calls), fates); self.assertGreaterEqual(len(self.ex.events), 1, fates)
+            if fates == ["back"]: self.assertNotEqual(*self.calls()); self.assertIn("l0: refunded on the chain: nothing was paid, the line may run again", out)       # another miner
+            if fates == ["drop"]: self.assertIn("the miner gave up", self.rows(what="detail")[0][0])
+        for extra in (("--no-explorer",), ("--dry-run",)):
+            self.hold(); self.ex.fates = ["back"]; self.run_("ok", *extra, wait=0); self.assertEqual(([s for s, _ in self.rows()], self.ex.events), (["unknown"], []), extra)
+    def test_a_refund_is_never_taken_for_a_payment(self):
+        self.ex.fates = ["back"]; self.run_("errchannel", wait=0); self.assertEqual((self.rows(), self.rows(self.reg, "state")), ([("unknown", self.CH)], [("unknown",)])); self.assertIn("FLOP came back", self.checked("--registry", self.reg)); self.assertEqual((self.rows(), self.rows(self.reg, "state")), ([("refunded", self.CH)], []))
+    def test_a_refund_counts_toward_the_cap_and_is_tried_once_per_run(self):
+        self.hold(); self.ex.fates = ["back"]; _, out, _ = self.run_("ok", "--cap", "1", wait=0); self.assertIn("cap of 1 opened sessions reached", out); self.assertEqual(([s for s, _ in self.rows()], len(self.calls())), (["refunded"], 1))
+        self.hold(); self.ex.fates = ["back", "open"]; self.run_("errchannel", wait=0); self.assertEqual(([s for s, _ in self.rows()], len(self.calls())), (["refunded", "unknown"], 2))
+    def test_a_channel_that_may_be_anothers_never_moves_a_line(self):
+        self.ex.kind = "ok"; self.run_("fail", wait=.5); self.assertEqual((self.rows(), self.rows(what="sure")), (self.HELD, [(None,)]))        # two channels could be ours
+        for fates in (["paid"], ["back"]): self.ex.fates = fates; self.run_("ok", wait=0); self.assertEqual((self.rows(), self.ex.events), (self.HELD, []), fates); self.assertIn("l0: still HELD. It's not certain", self.tool("check", "--registry", self.reg))
+        self.setUp(); self.ex.kind = "one"; self.run_("fail", wait=.5); self.assertEqual((self.rows(), self.rows(what="sure")), (self.HELD, [(1,)]))
+    def test_a_run_that_was_killed_is_asked_about_too(self):
+        for fates, state in ((["paid"], "settled"), (["back"], "refunded"), (["open"], "opening")):
+            self.setUp(); self.ex.kind = "one"; p = self.start("sleep")
+            for _ in range(200):
+                if os.path.exists(self.db) and os.path.exists(self.log) and self.rows()[0][1]: break
+                time.sleep(.05)
+            p.kill(); p.communicate(timeout=20); subprocess.run(["pkill", "-f", self.d + "/cli"]); self.assertEqual(self.rows(), [("opening", SEEN)]); self.ex.fates = fates; self.run_("ok", wait=0, limit=20); self.assertEqual(self.rows()[0], (state, SEEN), fates)
+            self.assertEqual((len(self.rows()), self.rows(self.reg, "state")), (2, [("settled",)]) if state == "refunded" else (1, [(state,)]), fates)
+    def test_a_run_asks_again_while_it_goes_on(self):
+        """The first line is held; while the second one is in session the chain shows how the first ended. It isn't opened again in this run."""
+        for fates, state in (("paid", "settled"), ("back", "refunded")):
+            self.setUp(); Path(self.jobs).write_text("".join(json.dumps({"id": f"l{i}", "key": f"k#{i}", "prompt": "Summarise: " + "text " * 100}) + "\n" for i in (0, 1)))
+            Path(self.d, "cli").write_text(FAKE.replace('if mode == "ok":', 'if sum(1 for _ in open(os.environ["FAKE_LOG"])) == 1: mode = "errchannel"\nif mode == "ok":', 1)); self.ex.kind, self.ex.fates = "none", ["open", "open", "open", fates]
+            rc, _, _ = self.run_("ok", wait=2.5, recheck=.3); self.assertEqual((rc, [s for s, _ in self.rows()], len(self.calls())), (0, [state, "settled"], 2), fates)
+            self.assertEqual(self.rows(self.reg, "key, state"), [("k#0", "settled")] * (state == "settled") + [("k#1", "settled")], fates); self.assertIsNotNone(self.rows(what="chain_ts")[0][0])
+    def test_check_says_how_each_held_line_ended(self):
+        for fates, says, state in ((["paid"], "l0: PAID, but no reply was received", "settled"), (["back"], "FLOP came back. The next run tries the line again.", "refunded"), (["drop"], "still HELD. The miner gave up; claim the", "unknown"), (["open"], "still HELD. Nothing final", "unknown"), (["down"], "still HELD. The explorer gave no answer", "unknown")):
+            self.hold(); self.ex.fates = fates; out = self.checked("--registry", self.reg); self.assertIn(says, out); self.assertEqual((self.rows()[0][0], self.rows(self.reg, "state")), (state, {"refunded": []}.get(state, [(state,)])), fates); self.assertEqual(len(self.calls()), 1)
+        self.hold(); self.ex.fates = ["paid"]; self.assertIn("pass the --registry of its run", self.checked()); self.assertEqual(self.rows()[0][0], "unknown")
+        self.checked("--registry", self.reg); self.assertEqual(self.checked(), "No held lines.\n")
+        self.setUp(); self.ex.kind = "one"; p = self.start("ok", wait=3); time.sleep(1.5); self.ex.fates = ["back"]; err = subprocess.run([sys.executable, TOOL, "--db", self.db, "check"], capture_output=True, text=True); self.assertEqual(err.returncode, 1); self.assertIn("a run is using", err.stderr); p.communicate(timeout=20)
+        gone = os.path.join(self.d, "no.db"); self.assertEqual(subprocess.run([sys.executable, TOOL, "--db", gone, "check"], capture_output=True).returncode, 1); self.assertFalse(os.path.exists(gone))
+    def checked(self, *a):
+        r = subprocess.run([sys.executable, "-c", EXPLORED, TOOL, self.url, "20", "--db", self.db, "check", *a], capture_output=True, text=True); self.assertEqual((r.returncode, r.stderr), (0, "")); return r.stdout
     def test_ctrl_c_during_that_question_leaves_the_line_held(self):
         self.ex.fates = ["open"]; p = self.start("errchannel", wait=0, url=self.url)
         for _ in range(200):
             if self.ex.events: break
             time.sleep(.02)
-        p.send_signal(__import__("signal").SIGINT); _, err = p.communicate(timeout=20); self.assertIn("l0 is HELD until resolve", err); self.assertEqual(self.rows(), [("unknown", "0x" + "9" * 64)])
+        p.send_signal(__import__("signal").SIGINT); _, err = p.communicate(timeout=20); self.assertIn("l0 is HELD until the chain shows how it ended", err); self.assertEqual(self.rows(), [("unknown", "0x" + "9" * 64)])
     FAILS = (("fail", ["failed"] * 3), ("nooffer", ["noffer"] * 2), ("fee", ["noffer"] * 2))          # what the CLI says without naming a channel, and what the run does then
     HELD = [("unknown", SEEN)]
     def test_the_explorer_changes_nothing_when_the_cli_names_the_channel_or_is_stopped(self):
@@ -793,7 +838,7 @@ class E(unittest.TestCase):
             if os.path.exists(self.db) and os.path.exists(self.log) and self.rows()[0][1]: break
             time.sleep(.05)
         p.send_signal(__import__("signal").SIGTERM); p.communicate(timeout=20); self.assertEqual(self.rows(), [("opening", SEEN)])
-        url = f"https://testnet.flopscan.io/channels/{SEEN}"; self.assertIn(f"HELD l0: channel {SEEN}: run interrupted. Check it (`flop channel ...` or {url}), then `resolve l0", self.tool("status"))
+        url = f"https://testnet.flopscan.io/channels/{SEEN}"; self.assertIn(f"HELD l0: channel {SEEN}: run interrupted. Ask the chain with `check`, or look yourself (`flop channel ...` or {url}), then `resolve l0", self.tool("status"))
         self.assertNotIn(SEEN, self.tool("watch", "--once")); self.run_(wait=0); self.assertEqual(len(self.calls()), 1)      # held: not opened again
         self.assertIn("1 attempt(s) of l0 marked failed", self.tool("resolve", "l0", "--retry", "--registry", self.reg)); self.run_(wait=0)
         self.assertEqual(self.rows(), [("failed", SEEN), ("settled", "0xabc")])
@@ -1080,14 +1125,14 @@ class V(unittest.TestCase):
                 if name in ("wallet", "pool", "fee"): self.assertEqual(out.count(self.STATES[name][1].split(" (1:24)")[0]), 1, at); self.assertFalse(any("waiting 120 s" in l for l in status), at)     # the table says it
                 self.assertEqual(any(l.startswith("• last event ") for l in status), name != "capped", at); self.assertTrue(all(re.match(r"[●•] ", l) for l in status), at)
                 want = ["• " + x for x in v["insights"]] + ["• SETTLED MAX adds the offer minimums. It is not the bill.", "• CAP counts failed and held lines. A refusal does not."]
-                if alive and name != "dry": want += ["• FEE waits while the multiplier is above 50x.", "• One step: open, serve, settle. No progress shows until the CLI exits.", "• Stopping a session leaves that line HELD until you resolve it."]
-                self.assertEqual(info, want, at); self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", out)), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), {"dry": 0, "starting": 1}.get(name, 1 + alive), at)
+                if alive and name != "dry": want += ["• FEE waits while the multiplier is above 50x.", "• One step: open, serve, settle. No progress shows until the CLI exits.", "• Stopping a session leaves that line HELD until the chain shows how it ended."]
+                self.assertEqual(info, want, at); self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", out)), int(alive and name != "dry"), at); self.assertEqual(out.count("resolve"), int(alive and name not in ("dry", "starting")), at)
         done = self.f.view(self.snap([dict(line="a")], dict(phase="stopped", stop_reason="end of the job file", cap=2, tries=3, updated_ts=190)))
         self.assertEqual("\n".join(self.text(done)).count(self.f.clock(190)), 1)                       # DONE has the time of the last event
         for w, h in ((112, 30), (79, 39), (79, 23)):                                                  # without INFO the sentence says it, if it fits whole
             s = "\n".join(self.text(self.session(), w, h)); self.assertNotIn("── INFO", s); self.assertEqual(s.count("no progress until the CLI exits"), 1)
         for w, sep in ((132, r"  ·  "), (112, r"\n• ")):
-            self.assertRegex("\n".join(self.text(self.state("capped"), w)), rf"(?m)^• HELD: line-3: a new run skips these lines until you resolve them{sep}up to 1.0 FLOP at risk: check the wallet's channels$")
+            self.assertRegex("\n".join(self.text(self.state("capped"), w)), rf"(?m)^• HELD: line-3: a new run asks the chain how these lines ended{sep}up to 1.0 FLOP at risk: check the wallet's channels$")
     def ledger(self, *sessions, **st):
         """view() of a run with the lines l1 to l9 and these sessions: (line, state, minutes or None for no end time, detail). `st` changes run_status, or `live`."""
         at, atts = 10000, []
@@ -1137,8 +1182,12 @@ class V(unittest.TestCase):
         for h in (*range(16, 62), None): self.assertEqual(len(re.findall("(?i)no progress (?:shows )?until the CLI exits", "\n".join(self.text(self.long_run(4, 8), 112, h)))), 1, h)        # said in STATUS when the notes are gone
     def test_what_the_chain_said_is_in_the_note_and_the_log(self):
         v = self.ledger(("l1", "settled", 4), ("l2", "settled", 4, self.f.NO_REPLY), ("l3", "unknown", 3, self.f.GAVE_UP), ("l4", "unknown", 30, "CLI still running"), ("l5", "settled", 30, "CLI still running"), line="l6", max_fee=50)
-        notes = {r["line"]: (r["state"], r["note"]) for r in v["rows"]}; self.assertEqual([notes[f"l{i}"] for i in range(1, 6)], [("settled", "reply accepted"), ("settled", "paid, but no reply received"), ("HELD", "miner gave up; claim the escrow back"), ("HELD", "unknown: CLI still running: check the wallet's channels, then resolve"), ("settled", "paid, but no reply received")])
-        s = "\n".join(self.text(v)); self.assertIn(" miner gave up; claim the escrow back ", s); self.assertIn(" paid, but no reply received ", s); self.assertRegex(s, r"l3  held +the miner gave up before any work"); self.assertRegex(s, r"l5  settled +no reply received, 500 tokens")
+        notes = {r["line"]: (r["state"], r["note"]) for r in v["rows"]}; self.assertEqual([notes[f"l{i}"] for i in range(1, 6)], [("settled", "reply accepted"), ("paid", "paid, but no reply received"), ("HELD", "miner gave up; claim the escrow back"), ("HELD", "unknown: CLI still running: check the wallet's channels, then resolve"), ("paid", "paid, but no reply received")])
+        s = "\n".join(self.text(v)); self.assertIn(" miner gave up; claim the escrow back ", s); self.assertIn(" paid, but no reply received ", s); self.assertRegex(s, r"l3  held +the miner gave up before any work"); self.assertRegex(s, r"l5  paid +no reply received, 500 tokens")
+    def test_what_became_of_held_lines_is_on_the_screen(self):
+        v = self.ledger(("l1", "settled", 4), ("l2", "settled", 4, self.f.NO_REPLY), ("l3", "refunded", 3, self.f.REFUNDED), ("l4", "unknown", 3, self.f.GAVE_UP), line="l6", max_fee=50); s = "\n".join(self.text(v)); by = {r["line"]: r for r in v["rows"]}
+        self.assertEqual([by[f"l{i}"]["state"] for i in range(1, 5)], ["settled", "paid", "refunded", "HELD"]); self.assertEqual((by["l3"]["try_"], by["l4"]["try_"]), ("0/3", "1/3")); self.assertIn(" escrow is back; a new run tries again ", s)
+        self.assertEqual([c for c, _ in v["counts"]][:2], ["1 settled", "1 paid"]); self.assertIn("1 refunded", dict(v["counts"])); self.assertRegex(s, r"l3  refunded +the escrow came back"); self.assertEqual((self.f.mark("paid"), self.f.mark("refunded")), (("■", "cyan"), ("□", "tile")))
     def test_status_is_one_line_if_it_fits(self):
         ended = lambda w, **k: self.sections(self.text(self.f.view(self.snap([], dict(dict(phase="stopped", stop_reason="interrupted (Ctrl-C)", cap=2, tries=3, updated_ts=190, lines='[{"id": "a"}]'), **k))), w))["STATUS"]; t = self.f.clock(190)
         self.assertEqual(ended(112), [f"● DONE: interrupted (Ctrl-C) {t}  ·  0 of 1 lines finished  ·  1 queued"]); self.assertEqual(ended(60), [f"● DONE: interrupted (Ctrl-C) ({t})", "• 0 of 1 runnable lines finished  ·  1 queued"])

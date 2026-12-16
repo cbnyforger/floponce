@@ -47,8 +47,8 @@ python3 floponce.py --db unattended.db run examples/unattended.jsonl --registry 
 - **`--registry work.db`** remembers the paid keys. Another job file or tool that uses the same registry won't pay for them
   again. To buy a new version, change both the `id` and the `key`, for example from `v1` to `v2`.
 - **`--wallet-lock wallet.lock`** makes tools that use the same folder take turns with the wallet.
-- **Check for held lines** after a run with `python3 floponce.py --db unattended.db status`. A held line waits for
-  [your decision](../README.md#before-you-spend).
+- **Check for held lines** after a run with `python3 floponce.py --db unattended.db check --registry work.db`.
+  It asks the chain how they ended; [see what can happen](../README.md#before-you-spend).
 
 ## Miner
 
