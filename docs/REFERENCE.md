@@ -117,10 +117,12 @@ python3 floponce.py run jobs.jsonl --keystore my-testnet-wallet.json --password-
 By default a run picks at random from the eligible offers. With `--pick fast` it picks miners that settled fast more often.
 The history comes from the public explorer (testnet.flopscan.io). It is not a promise.
 
-- **The score** is the share of a miner's sessions that were paid within 5 minutes of opening, over the last hour. With fewer
+- **The score** is the share of a miner's sessions that were paid within 20 minutes of opening, over the last hour. (Until 18
+  December 2026 it was 5 minutes; since the chain upgrade of 16 December few sessions settle that fast.) 20 minutes is only the
+  score's cutoff: a channel lives longer, and a session that settles later is paid all the same. With fewer
   than 10 sessions in that hour it covers up to 24 hours, as far as the newest 200 channels reach; with still fewer than 10
-  the miner is unknown. One that is still open after 5 minutes counts as not fast.
-- **Left out**: sessions younger than 5 minutes, escrows under 1 FLOP, the miner's payments to itself, and all but the newest
+  the miner is unknown. One that is still open after 20 minutes counts as not fast.
+- **Left out**: sessions younger than 20 minutes, escrows under 1 FLOP, the miner's payments to itself, and all but the newest
   5 sessions of each buyer.
 - **The pick** is random, weighted by the score squared plus a little for everyone, so slow and new miners still get a turn.
   A small sample is pulled towards the average of the miners on offer, and an unknown miner counts as that average. The last 5

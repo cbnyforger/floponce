@@ -32,7 +32,9 @@ LOOK_AT = (15, 30, 60, 120, 300)                           # s into a session wh
 CHECK, GRACE, AGAIN = 30, 60, 15                           # s between two looks at that channel; from a miner's giving up to the second look; before asking again if it was paid
 RECHECK = 300                                              # s between two looks, during a run, at how the held sessions ended
 ASK, LAST_LOOK = 8, 10                                     # s for one question, all included, and the longest that a failed session waits for it
-FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
+FAST, FRESH, SCORE_LIMIT, ENOUGH = 1200, 900, 20, 10       # s: a fast settlement, how long a score is used, the most that scoring takes; sessions for a score
+# FAST is 20 minutes of wall clock, a cutoff for the score only (a channel lives longer, and a line is done whenever it settles). It was
+# 300 until 18 Dec 2026: since the chain upgrade of 16 Dec few sessions settle within 5 minutes, and that share was the same for all miners.
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
 ACCOUNT_KEY = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"   # System.Account, then the account
 OPEN_FEE = .012                                            # FLOP: what an open costs on the chain at a multiplier of 1x (December 2026)

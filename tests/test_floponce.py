@@ -914,9 +914,9 @@ class S(unittest.TestCase):
     def setUp(self):
         self.ex.asked, self.ex.now, self.ex.most, self.ex.kind = [], 0, 0, "ok"; self.d = tempfile.mkdtemp(); self.db, self.log, self.jobs = (os.path.join(self.d, x) for x in ("l.db", "calls", "jobs.jsonl"))
         Path(self.d, "cli").write_text(FAKE); self.lines(1)
-        for k, v in (("EXPLORER", self.url), ("SCORE_LIMIT", 2)): p = unittest.mock.patch.object(self.f, k, v); p.start(); self.addCleanup(p.stop)
+        for k, v in (("EXPLORER", self.url), ("SCORE_LIMIT", 2), ("FAST", 300)): p = unittest.mock.patch.object(self.f, k, v); p.start(); self.addCleanup(p.stop)
     def lines(self, n): Path(self.jobs).write_text("".join(json.dumps({"id": f"l{i}", "prompt": "Summarise: " + "text " * 100}) + "\n" for i in range(n)))
-    CODE = EXPLORED.replace("f.main()", "f.SCORE_LIMIT = 2; f.main()")
+    CODE = EXPLORED.replace("f.main()", "f.SCORE_LIMIT = 2; f.FAST = 300; f.main()")      # these tests were written for a 300 s FAST
     def tool(self, *args, mode="ok", url=None, seed=7):
         p = subprocess.run([sys.executable, "-c", self.CODE.replace("random.seed(7)", f"random.seed({seed})"), TOOL, url or self.url, "20", "--db", self.db, *args], env=dict(os.environ, FAKE_MODE=mode, FAKE_LOG=self.log, FAKE_WAIT="0"),
                            cwd=self.d, capture_output=True, text=True, timeout=60); self.assertNotIn("Traceback", p.stderr); return p
@@ -925,6 +925,13 @@ class S(unittest.TestCase):
     def calls(self): return Path(self.log).read_text().split() if os.path.exists(self.log) else []
     def sql(self, q, db=None): c = sqlite3.connect(db or self.db); r = c.execute(q).fetchall(); c.close(); return r
     def stats(self, rows): return self.f.settle_stats(rows, "5M", time.time())
+    def test_fast_is_twenty_minutes(self):
+        f = load_tool(); self.assertEqual(f.FAST, 1200); t = time.time()      # not pinned: the module as it ships
+        rows = [ch("5M", 1500 + i, 1000) for i in range(10)] + [ch("5M", 1500, 1300), ch("5M", 600, 100)]
+        s = f.settle_stats(rows, "5M", t); self.assertEqual((s["n"], s["fast"]), (11, 10))      # paid in 1,300 s: not fast; 600 s old: not counted yet
+        p = subprocess.run([sys.executable, "-c", EXPLORED.replace("f.main()", "f.SCORE_LIMIT = 2; f.main()"), TOOL, self.url, "20", "--db", self.db, "miners", "--indexer", self.ix],
+                           env=dict(os.environ, FAKE_MODE="ok", FAKE_LOG=self.log, FAKE_WAIT="0"), cwd=self.d, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("paid within 20 minutes", p.stdout)
     def test_the_fast_share_of_the_last_hour(self):
         ok = [ch("5M", 400 + i, 100 + i) for i in range(10)]; s = self.stats(ok); self.assertEqual((s["n"], s["fast"], s["window"], round(s["median"])), (10, 10, 3600, 104))
         for extra, n, fast in (([ch("5M", 301)], 11, 10), ([ch("5M", 290)], 10, 10), ([ch("5M", 290, 5)], 10, 10),                      # still open after 300 s: not fast; younger than 300 s: not counted yet
