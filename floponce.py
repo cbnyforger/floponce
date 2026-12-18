@@ -36,6 +36,12 @@ FAST, FRESH, SCORE_LIMIT, ENOUGH = 300, 900, 20, 10        # s: a fast settlemen
 FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"   # TransactionPayment.NextFeeMultiplier
 ACCOUNT_KEY = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"   # System.Account, then the account
 OPEN_FEE = .012                                            # FLOP: what an open costs on the chain at a multiplier of 1x (December 2026)
+BLOCK_S = 3                                                # s: the slowest block time the CLI's time limit allows for (1.6-2.4 s measured in December 2026)
+def cli_limit(duration):
+    """How long the CLI may run, in s. A channel lives `duration` blocks, not seconds (the SDK counts a block per expected second), and
+    the CLI waits for the settle until that lifetime is over, then claims the refund itself. Stopped before that, a late settle loses
+    its reply and an unsettled escrow stays locked until somebody claims it. So: the lifetime at BLOCK_S s a block, and 10 minutes."""
+    return math.ceil((duration or 0) * BLOCK_S) + 600
 
 def storage(rpc, key):
     """What the chain keeps under `key`; None if it has nothing there."""
@@ -404,12 +410,12 @@ def run_session(a, o, prompt, max_tokens, gone=None):
            "--max-tokens", str(max_tokens), "--max-duration", str(a.duration), "--via", "offer", "--indexer", o["indexer"],
            "--endpoint", o["endpoint"], "--json"]
     try:
-        rc, stdout, stderr = run_cli(cmd, a.duration + 600, gone); out = stdout + "\n" + stderr
+        rc, stdout, stderr = run_cli(cmd, cli_limit(a.duration), gone); out = stdout + "\n" + stderr
     except NotStarted as e:
         own = isinstance(e.__cause__, ValueError) or getattr(e.__cause__, "errno", 0) == errno.E2BIG        # this prompt doesn't fit on a command line
         return dict(state="noffer", detail=str(e)[:300], **({"skip": True} if own else {"stop": str(e)[:300]}))
     except subprocess.TimeoutExpired:
-        return dict(state="unknown", detail=f"CLI still running after {a.duration + 600} s (stopped): check the wallet's channels")
+        return dict(state="unknown", detail=f"CLI still running after {cli_limit(a.duration)} s (stopped): check the wallet's channels")
     j = {}
     for text in (stdout, stderr):                      # the CLI prints a result on stdout, but an error on stderr
         m = re.search(r"(?ms)^\{.*\}", text or "")
@@ -1081,7 +1087,7 @@ def view(s, mode="watch", keys=None):
     if alive and phase == "in_session":
         op = [x for x in by.get(cur, []) if x["state"] == "opening"]
         now_ = (f"{scrub(cur)} in session on {scrub(rs.get('miner'))}: {mmss(t_now - op[-1]['ts'] if op else 0)} of "
-                f"{mmss((rs.get('duration') or 0) + 600)}; no progress until the CLI exits", "cyan")
+                f"{mmss(cli_limit(rs.get('duration')))}; no progress until the CLI exits", "cyan")
     elif alive: now_ = (scrub(rs.get("note")) or "starting", "amber" if str(phase).startswith("waiting") else "cyan")
     elif live == "DONE": now_ = (f"DONE: {scrub(rs.get('stop_reason')) or 'stopped'} ({clock(rs.get('updated_ts'))})", "b")
     elif live == "STALE": now_ = (f"STALE: the run (pid {rs.get('pid')}) is gone and left no stop record (crash or kill); last phase {scrub(phase)}", "AMBER")
@@ -1563,7 +1569,7 @@ def main():
     r.add_argument("--keystore", required=True, help="your FLOP testnet wallet (Polkadot JSON keystore)")
     r.add_argument("--password-env", help="environment variable holding the keystore password")
     r.add_argument("--model", default="qwen/qwen3-14b"); r.add_argument("--max-flop", type=AMOUNT, default=2.0, help="highest offer minimum you will pay")
-    r.add_argument("--max-tokens", type=ONE, default=1200); r.add_argument("--duration", type=ONE, default=1200, help="channel lifetime, s")
+    r.add_argument("--max-tokens", type=ONE, default=1200); r.add_argument("--duration", type=ONE, default=1200, help="channel lifetime, s (the chain counts it in blocks, one per s)")
     r.add_argument("--cap", type=COUNT, default=20, help="opened sessions in this ledger, ever"); r.add_argument("--tries", type=COUNT, default=3)
     r.add_argument("--per-miner", type=COUNT, default=3, help="opened sessions per miner in this ledger")
     r.add_argument("--min-pool", type=COUNT, default=3, help="wait until this many eligible offers exist")

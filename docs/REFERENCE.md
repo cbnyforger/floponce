@@ -96,9 +96,10 @@ A run asks the explorer about a held line when it reaches that line, and every 5
 
 **The escrow of a held line doesn't come back by itself.** If the session was never paid, the wallet that opened it can
 claim the escrow with the chain call `computeChannel.timeout`, but not before the channel is `--duration` **blocks** old:
-1,200 blocks at the default, which took about 48 minutes in December 2026, not 20. An earlier claim is refused. The
+1,200 blocks at the default, which took 33 to 48 minutes in December 2026, not 20. An earlier claim is refused. The
 official CLI (0.12.2) makes this claim only for a session that it is still running at that time, and has no command for
-it. floponce can't make it. Until the claim, the miner could still settle, so wait for it before you `resolve` with
+it. That is why a run lets the CLI run for the whole lifetime of the channel, counted at 3 s a block, plus 10 minutes. floponce
+can't make the claim itself. Until the claim, the miner could still settle, so wait for it before you `resolve` with
 `--retry`.
 
 `--cap` (default 20) limits the opened sessions in a ledger, ever. Use a new `--db` for a new budget.
@@ -240,7 +241,8 @@ What the labels mean:
 - **The expanded row**: the line in session has a second row, with the time the session was `OPENED`, its `ESCROW CAP`,
   `LIMIT`, `EXPLORER` and `TIME USED`. While the run waits for the wallet, for offers or for a lower fee, that row says what
   it waits for, in orange, and so is the border of the table. Between sessions and after the run no line is expanded.
-- **`LIMIT 2:12 / 30:00`**: the time used and the official CLI's time limit (`--duration` + 600 s). It is the limit for one
+- **`LIMIT 2:12 / 70:00`**: the time used, and when floponce stops the official CLI: `--duration` blocks at 3 s each, more than the
+  1.6 to 2.4 s a block took in December 2026, + 600 s. That is after the chain's own deadline for the session. It is the limit for one
   session of one line, not for the run: it starts again for each line and each try.
 - **`EXPLORER open ↗`**: the state of the session's channel on the chain, `open` or `paid`, as a link to its page on the block
   explorer. On that page, "Finalized" only means that the block with the opening is final, not that the session is over. It is

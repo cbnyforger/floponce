@@ -228,7 +228,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | `--model NAME` | `qwen/qwen3-14b` | The model to buy. |
 | `--max-flop FLOP` | `2` | The most escrow for one session: offers that ask for more are left out. A line can set a lower one with `max_flop`. |
 | `--max-tokens N` | `1200` | The longest answer, for lines that don't set their own `max_tokens`. |
-| `--duration SECONDS` | `1200` | How long a session's channel may stay open. |
+| `--duration SECONDS` | `1200` | How long a session's channel may stay open. The chain counts it in blocks, one per second, and a block took 1.6 to 2.4 s in December 2026. The miner has to settle within it. |
 | `--cap N` | `20` | The most sessions this ledger may ever open. Refused ones don't count. |
 | `--tries N` | `3` | The most sessions for one line. |
 | `--per-miner N` | `3` | The most sessions with one miner, in this ledger. |

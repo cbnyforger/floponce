@@ -317,7 +317,7 @@ class T(unittest.TestCase):
         finally: p.kill(); p.communicate(timeout=20)
         self.assertIn("LIVE  pid ok", out); self.assertIn("l0 in session on 5Miner", out); self.assertIn("No progress shows until the CLI exits.", out)
         self.assertIn("not settled yet", out); self.assertRegex(out, r"in session\s+1/3\s+5Miner\d")
-        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 30:00   EXPLORER -        TIME USED: #( \.)+ ")
+        self.assertRegex(out, r"\+ OPENED \d\d:\d\d:\d\d .* / 70:00   EXPLORER -        TIME USED: #( \.)+ ")
     def test_bare_command(self):
         p = self.tool(cwd=self.d)                                     # no terminal: usage, exit 2, nothing created
         self.assertEqual(p.returncode, 2); self.assertIn("usage:", p.stderr); self.assertNotIn("floponce.db", os.listdir(self.d))
@@ -1024,13 +1024,20 @@ class S(unittest.TestCase):
         self.assertIn("No offers", self.tool("miners", "--indexer", self.ix, "--model", "qwen/other").stdout); self.setUp(); self.ex.kind = "429"; p = self.tool("miners", "--indexer", self.ix); self.assertIn("(HTTP 429)", p.stdout); self.assertEqual(len(re.findall(r"(?m)^ +- +- .*5Miner", p.stdout)), 5)
     def test_pick_fast_needs_the_explorer(self):
         p = self.run_("--pick", "fast", "--no-explorer"); self.assertNotEqual(p.returncode, 0); self.assertIn("--pick fast needs the explorer", p.stderr); self.assertFalse(os.path.exists(self.db)); self.assertNotEqual(self.run_("--pick", "best").returncode, 0)
+    def test_the_cli_may_run_for_the_whole_lifetime_of_the_channel(self):
+        got = []; a = unittest.mock.Mock(cli="fake-cli", keystore="k.json", password_env=None, duration=1200)
+        o = dict(miner="5M", model="qwen/qwen3-14b", escrow=1, indexer="http://ix", endpoint="http://m")
+        out = json.dumps({"reply": "x", "channel": "0x" + "1" * 64, "settle_tx": "0x5"})
+        with unittest.mock.patch.object(self.f, "run_cli", lambda cmd, limit, gone=None: got.append(limit) or (0, out, "")):
+            self.assertEqual(self.f.run_session(a, o, "p", 10)["state"], "settled"); a.duration = 3600; self.f.run_session(a, o, "p", 10)
+        self.assertEqual(got, [4200, 11400])      # the lifetime at 3 s a block, and 10 minutes; not --duration + 600
     def test_the_typical_time_in_the_view(self):
         self.lines(1); Path(self.d, "ex.txt").write_text("5Miner1\n5Miner2\n5Miner3\n5Miner4\n"); p = self.run_("--pick", "fast", "--exclude", os.path.join(self.d, "ex.txt"), "--min-pool", "1"); self.assertEqual(self.sql("SELECT typical, pick FROM run_status"), [(60, "fast")], p.stdout)
         st = dict(phase="in_session", pid=os.getpid(), started_ts=1, updated_ts=9, line="a", miner="5MinerAb", tries=3, cap=9, duration=1200, max_fee=50, lines='[{"id": "a"}]', typical=250, pick="fast"); snap = lambda **k: dict(V.snap(self, [dict(line="a", state="opening", ts=100, end_ts=None, miner="5MinerAb")], dict(st, **k), live="LIVE"), now=232)
         v = self.f.view(snap()); self.assertEqual((v["typical"], v["pick"]), ("4:10", ("Fast miners are picked more often, by their public history. It is not a promise.", "grey"))); bare = self.f.view(snap(typical=None, pick=None)); self.assertEqual((bare["typical"], bare["pick"]), (None, None))
         self.assertEqual({k: x for k, x in v.items() if k not in ("typical", "pick")}, {k: x for k, x in bare.items() if k not in ("typical", "pick")}); text = lambda v, w: ["".join(t for t, _ in ps) for ps in self.f.screen(v, w)]
         for w in (40, 60, 80, 101, 102, 112, 118, 119, 126, 127, 132):
-            d = next(l for l in text(v, w) if "└ " in l); self.assertEqual("LIMIT 2:12 / 30:00   typical 4:10   EXPLORER –  " in d, w >= 102, (w, d)); self.assertEqual("ESCROW CAP" in d, w >= 119, (w, d)); self.assertIn("LIMIT 2:12 / 30:00", d); self.assertEqual("TIME USED: ■" in d, w >= 60); self.assertNotIn("typical", "".join(text(bare, w)))
+            d = next(l for l in text(v, w) if "└ " in l); self.assertEqual("LIMIT 2:12 / 70:00   typical 4:10   EXPLORER –  " in d, w >= 102, (w, d)); self.assertEqual("ESCROW CAP" in d, w >= 119, (w, d)); self.assertIn("LIMIT 2:12 / 70:00", d); self.assertEqual("TIME USED: ■" in d, w >= 60); self.assertNotIn("typical", "".join(text(bare, w)))
         info = "\n".join(text(v, 112)); self.assertIn("• Fast miners are picked more often, by their public history. It is not a promise.\n", info); self.assertEqual(info.count("typical"), 1)
         for k in (dict(phase="between"), dict(phase="waiting_fee")): self.assertIsNone(self.f.view(snap(**k))["typical"])
     def test_an_older_ledger_gets_the_new_status_columns(self):
@@ -1101,7 +1108,7 @@ class V(unittest.TestCase):
               "dry": ("between", "dry run: would open on 5MinerAb, escrow 0.9", "DRY RUN"), "capped": ("stopped", None, "DONE"), "finished": ("stopped", None, "DONE"),
               "stale": ("in_session", "x", "STALE"), "none": (None, None, "NO RUN STATUS")}
     def state(self, name, mode="live", lines=8, used=132):
-        """view() of one ledger in one state: line-1 is the current line, `used` seconds into the CLI's 30:00 when it is in session; the others are
+        """view() of one ledger in one state: line-1 is the current line, `used` seconds into the CLI's 70:00 when it is in session; the others are
         settled, held, failed, refused, skipped, queued."""
         phase, text, _ = self.STATES[name]; ids = [f"line-{i}" for i in range(1, lines + 1)]
         st = dict(phase=phase, note=text, pid=os.getpid(), started_ts=1, updated_ts=9000, line="line-1", miner="5MinerAb", escrow=0.9, cap=20, tries=3, pool=70,
@@ -1141,7 +1148,7 @@ class V(unittest.TestCase):
                 self.assertEqual(sum(x in squeezed for x in (v["progress"], v["progress"].replace("runnable ", ""))), 1, at)
                 self.assertEqual(v["key"] is None, mode == "live" and title in ("DONE", "STALE", "NO RUN STATUS"))
     def test_status_says_what_is_true_now_and_info_what_the_figures_mean(self):
-        says = {"starting": "starting", "offers": "between sessions: reading signed offers", "session": "line-1 in session on 5MinerAb: 2:12 of 30:00", "between": "between sessions: last session settled",
+        says = {"starting": "starting", "offers": "between sessions: reading signed offers", "session": "line-1 in session on 5MinerAb: 2:12 of 70:00", "between": "between sessions: last session settled",
                 "dry": "dry run: would open on 5MinerAb, escrow 0.9", "capped": "DONE: cap of 4 opened sessions reached ", "finished": "DONE: end of the job file ", "stale": "STALE: the run (pid ", "none": "no run status in this ledger"}
         for name, (_, _, title) in self.STATES.items():
             for mode in ("live", "watch"):
@@ -1231,7 +1238,7 @@ class V(unittest.TestCase):
         ended = lambda w, **k: self.sections(self.text(self.f.view(self.snap([], dict(dict(phase="stopped", stop_reason="interrupted (Ctrl-C)", cap=2, tries=3, updated_ts=190, lines='[{"id": "a"}]'), **k))), w))["STATUS"]; t = self.f.clock(190)
         self.assertEqual(ended(112), [f"● DONE: interrupted (Ctrl-C) {t}  ·  0 of 1 lines finished  ·  1 queued"]); self.assertEqual(ended(60), [f"● DONE: interrupted (Ctrl-C) ({t})", "• 0 of 1 runnable lines finished  ·  1 queued"])
         n = len(ended(112)[0]); self.assertEqual((len(ended(80)), n), (1, 76)); self.assertEqual((len(ended(n)), len(ended(n - 1))), (1, 2))
-        self.assertEqual(self.sections(self.text(self.long_run(4, 8)))["STATUS"], ["● LIVE  pid ok  ·  3 of 8 lines finished  ·  3 settled, 1 in session, 4 queued", f"• last event {self.f.clock(9000)}", "• job-4 in session on 5MinerAb: 2:12 of 30:00"])
+        self.assertEqual(self.sections(self.text(self.long_run(4, 8)))["STATUS"], ["● LIVE  pid ok  ·  3 of 8 lines finished  ·  3 settled, 1 in session, 4 queued", f"• last event {self.f.clock(9000)}", "• job-4 in session on 5MinerAb: 2:12 of 70:00"])
         held = self.sections(self.text(self.ledger(("l1", "unknown", 1), phase="stopped", stop_reason="end of the job file", live="DONE")))["STATUS"]; self.assertEqual((len(held), held[1][:13], held[0][-8:]), (3, "• HELD: l1: a", "8 queued"))
         for name in self.STATES: self.assertEqual(sum("lines finished" in l for l in self.text(self.state(name), 200)), 1, name)
         for lines in (2, 3, 12, 60, 101):                                   # the same number of rows from the first line to the last, at every width
@@ -1255,7 +1262,7 @@ class V(unittest.TestCase):
                         held = any(r["state"] == "HELD" for r in v["rows"]); musts = [v["badge"][0]] + [v["clock"]] * (w >= 60) + ["HELD: "] * held + [" FLOP at risk: check "] * held
                         musts.append({"DONE": "● DONE: ", "STALE": "● STALE: the run", "NO RUN STATUS": "● no run status"}.get(title, "● LIVE"))
                         if w >= 79 and h != 16: musts.append("SETTLED MAX")
-                        if title == "IN SESSION": musts += ["└ ", " / 30:00", "• line-1 in session on "]; self.assertRegex(text, r"│ +line-1 +■ in session .*│\n(│ +│ +│ +│\n)?│ +└ .*LIMIT 2:12 / 30:00 .*┘ +│", at)
+                        if title == "IN SESSION": musts += ["└ ", " / 70:00", "• line-1 in session on "]; self.assertRegex(text, r"│ +line-1 +■ in session .*│\n(│ +│ +│ +│\n)?│ +└ .*LIMIT 2:12 / 70:00 .*┘ +│", at)
                         if title == "WAITING": self.assertRegex(text, r"│ +line-1 +□ waiting .*│\n(│ +│ +│ +│\n)?│ +└ WAITING: .*┘ +│", at)
                         if title not in ("IN SESSION", "WAITING"): self.assertNotIn("└", text, at)
                         for must in musts: self.assertIn(must, text, at)
@@ -1305,12 +1312,12 @@ class V(unittest.TestCase):
                     self.assertEqual(frame(upto(a[:k])), frame(upto(b[:k])), (at, w, h))
     def test_the_line_in_session_is_expanded_in_the_table(self):
         row = lambda w, v=None: next(l for l in self.text(v or self.session(), w) if "└ " in l).strip("│ ")
-        for w, n in ((132, 19), (112, 9), (104, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 30:00   EXPLORER –        TIME USED: ■( [■□]){{{n - 1}}} +┘$")
-        for w in (103, 90, 87): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   EXPLORER –        TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
-        for w in (86, 79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
-        for w in (60, 50): self.assertRegex(row(w), r"^└ LIMIT 2:12 / 30:00   TIME USED: ■( □){4,} +┘$")
+        for w, n in ((132, 19), (112, 9), (104, 5)): self.assertRegex(row(w), rf"^└ OPENED \d\d:\d\d:\d\d   ESCROW CAP 0\.9   LIMIT 2:12 / 70:00   EXPLORER –        TIME USED: ■( [■□]){{{n - 1}}} +┘$")
+        for w in (103, 90, 87): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 70:00   EXPLORER –        TIME USED: ■( □){4,} +┘$")       # the escrow cap is in the row above too
+        for w in (86, 79, 70): self.assertRegex(row(w), r"^└ OPENED \d\d:\d\d:\d\d   LIMIT 2:12 / 70:00   TIME USED: ■( □){4,} +┘$")
+        for w in (60, 50): self.assertRegex(row(w), r"^└ LIMIT 2:12 / 70:00   TIME USED: ■( □){4,} +┘$")
         for w in (40, 60, 79, 112, 200):
-            v = self.session(); v["info"] = [([(t.replace(" of 30:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]; text = "\n".join(self.text(v, w))
+            v = self.session(); v["info"] = [([(t.replace(" of 70:00", ""), st) for t, st in ps], standing) for ps, standing in v["info"]]; text = "\n".join(self.text(v, w))
             self.assertNotIn("TIME USED", text); self.assertNotIn("LIMIT", text); self.assertRegex(row(w, v), r"^└ .*TOOK 2:12(   EXPLORER –)? +┘$")             # no limit: no bar, none made up
         for name in self.STATES:
             for w, h in ((60, 23), (80, 30), (112, 60), (112, None), (200, 60)):
@@ -1388,11 +1395,11 @@ class V(unittest.TestCase):
             self.assertEqual(bool(self.links(got)), ok)
     def test_time_tiles(self):
         for w in (79, 112, 200):
-            for used in (0, 132, 900, 1799, 1800, 1860):
+            for used in (0, 132, 900, 4199, 4200, 4260):
                 s = self.text(self.session(used), w); l = next(l for l in s if "TIME USED" in l); tiles = re.search("[■□][■□ ]*[■□]", l).group(); full = tiles.count("■"); n = len(tiles.split())
-                self.assertEqual(tiles, " ".join("■" * full + "□" * (n - full))); self.assertEqual(full, n if used >= 1800 else n * used // 1800 + 1, (w, used))       # the share of the limit that is used, then the current tile
+                self.assertEqual(tiles, " ".join("■" * full + "□" * (n - full))); self.assertEqual(full, n if used >= 4200 else n * used // 4200 + 1, (w, used))       # the share of the limit that is used, then the current tile
                 styles = [st for ps in self.f.screen(self.session(used), w) if any(t == "TIME USED: " for t, _ in ps) for t, st in ps if t.strip() in ("■", "□")]
-                self.assertEqual(styles, ["white@run"] * n if used >= 1800 else ["white@run"] * (full - 1) + ["cyan@run"] + ["tile@run"] * (n - full))
+                self.assertEqual(styles, ["white@run"] * n if used >= 4200 else ["white@run"] * (full - 1) + ["cyan@run"] + ["tile@run"] * (n - full))
                 self.assertIn(" ".join("#" * full + "." * (n - full)), "\n".join(self.f.plain(self.session(used), w + 1)))      # without colour
     def test_the_figures_fit_with_a_long_model_and_ledger_name(self):
         for w in (40, 60, 79, 99, 112):
