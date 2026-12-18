@@ -255,7 +255,7 @@ The [reference](docs/REFERENCE.md) explains what a run does with them.
 | `--gap SECONDS` | `5` | The pause between sessions. |
 | `--wait SECONDS` | `120` | How long each wait for offers or a lower fee takes. |
 | `--max-waits N` | `30` | Stops the run after this many waits. The wait for the wallet ends after as much time. |
-| `--max-misses N` | `20` | Stops the run after this many refused sessions. |
+| `--max-misses N` | `20` | Stops the run after this many refused sessions. Three that the chain refused stop it sooner: each of those costs the open's fee. |
 | `--registry FILE` | none | A list of paid work to share between ledgers and tools: a line with a `key` is paid once. |
 | `--wallet-lock DIR` | none | Waits while this folder exists, then holds it, so that two tools don't use one wallet at once. |
 | `--wallet-stop-file FILE` | none | During that wait in the live view, the key `k` creates this file to ask the other tool to finish. |

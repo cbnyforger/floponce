@@ -402,6 +402,8 @@ NO_NODE = "npx isn't installed. The FLOP CLI needs Node.js 22 or newer: https://
 # What the official CLI says when another miner or line can't help, so the run stops. It can't open the wallet: nothing was signed. The wallet
 # can't pay: an open that fails on the chain for lack of FLOP costs its fee all the same, each time.
 NO_KEY = re.compile(r"invalid Polkadot keystore|keystore password (environment variable )?is |--password-env is required|(ENOENT|EACCES|EISDIR): .*\bopen ")
+ON_CHAIN = r"OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired"      # the chain refuses the open after taking its fee
+FEE_MISSES = 3                                             # opens the chain refused in a run, each at the cost of its fee, before the run stops
 NO_FLOP = re.compile(r"FundsUnavailable|Inability to pay|InsufficientBalance|insufficient (asset|fee|free|balance|funds)|balance too low", re.I)
 def run_session(a, o, prompt, max_tokens, gone=None):
     """-> the state of the attempt and what is known about it. stop: no other line can do better now. skip: this line can't run. mute: the
@@ -440,8 +442,10 @@ def run_session(a, o, prompt, max_tokens, gone=None):
     if npm: return dict(state="noffer", detail=stderr.strip()[:300], stop=f"npx can't get the FLOP CLI: {npm.group()}")
     broke = dict(stop=f"the wallet can't pay for a session: {detail[:200]}") if j and NO_FLOP.search(detail) else {}
     if not ch and j and detail.startswith("RPC unreachable: "): return dict(state="noffer", detail=detail[:300])      # the CLI connects before it opens anything
-    if not ch and not broke and re.search(r"no live signed offer|No matching unused signed|OfferNonceUsed|MinerCapacityFullyReserved|OfferExpired|fee multiplier", out):
+    if not ch and not broke and re.search(r"no live signed offer|No matching unused signed|fee multiplier", out):
         return dict(state="noffer", detail=detail[:300])
+    if not ch and not broke and re.search(ON_CHAIN, out):         # refused by the chain: nothing opened, but the open's fee is paid
+        return dict(state="noffer", detail=detail[:300], fee=True)
     if ch: return dict(state="unknown", channel=ch, detail=detail[:300], **broke)   # a channel exists: settle or refund is not ours to guess
     return dict(state="failed", detail=detail[:300] or f"the CLI ended without a word (exit code {rc})", mute=not j, **broke)
 
@@ -666,7 +670,7 @@ def cmd_run(a):
     if not jobs: log(f"{a.jobs}: no lines to run")
     todo = [j for j in jobs if j["id"] not in {b[0] for b in bad}]
     if over := sum((j.get("max_flop") or 0) > a.max_flop for j in todo): log(f"{over} line{'s' * (over != 1)} with a max_flop above --max-flop: the limit stays {a.max_flop:g} FLOP")
-    misses = nmiss = 0
+    misses = nmiss = fees = 0; charged = set()      # miners whose open the chain refused after taking its fee: not asked again in this run
     reg = registry(a.registry) if a.registry else None
     me = None if a.no_explorer or a.dry_run else own_address(a.keystore)
     status_begin(c, a, verdicts)
@@ -715,7 +719,7 @@ def cmd_run(a):
                 tried = {r[1] for r in rows if r[0] != "noffer"}      # a miner where nothing opened may be tried again
                 note(c, phase="reading_offers", line=j["id"], miner=None, escrow=None, note="reading signed offers")
                 pool = [o for o in offers(a.indexer or DEFAULT_INDEXERS, a.model, most(a.max_flop, j), a.duration)
-                        if o["miner"] not in exclude and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
+                        if o["miner"] not in exclude and o["miner"] not in charged and o["miner"] not in tried and per_miner(o["miner"]) < a.per_miner]
                 note(c, pool=len(pool))
                 if len(pool) < max(1, a.min_pool):
                     misses += 1; few = f" at {j['max_flop']:g} FLOP or less" if most(a.max_flop, j) < a.max_flop else ""
@@ -801,6 +805,8 @@ def cmd_run(a):
                 if r["state"] == "unknown" or r.get("skip"): break
                 if r["state"] == "noffer":
                     nmiss += 1
+                    if r.get("fee"): fees += 1; charged.add(o["miner"])
+                    if fees >= FEE_MISSES: stop(f"{fees} opens refused by the chain, each at the cost of its fee (the miner was full, or its offer used or expired): stopping"); return
                     if nmiss >= a.max_misses: stop(f"{nmiss} opens refused before a channel (offers gone, fees or no connection): stopping"); return
                 time.sleep(a.gap)
             time.sleep(a.gap)
@@ -1581,7 +1587,7 @@ def main():
     r.add_argument("--max-gn", type=ONE, default=240000); r.add_argument("--ratio", type=AMOUNT, default=4.0, help="prompt <= ratio x answer")
     r.add_argument("--min-chars", type=COUNT, default=300); r.add_argument("--gap", type=TIME, default=5)
     r.add_argument("--wait", type=COUNT, default=120); r.add_argument("--max-waits", type=COUNT, default=30)
-    r.add_argument("--max-misses", type=COUNT, default=20, help="stop the run after this many refused opens (nothing opened)")
+    r.add_argument("--max-misses", type=COUNT, default=20, help="stop the run after this many refused opens (nothing opened); 3 that the chain refused, each at the cost of its fee, stop it sooner")
     r.add_argument("--registry", help="shared SQLite work registry: lines with a 'key' are paid once across ledgers and tools")
     r.add_argument("--wallet-lock", metavar="DIR", help="share the wallet with other tools: wait while this folder exists (up to "
                    "--wait x --max-waits s), then hold it during the run")

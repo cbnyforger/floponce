@@ -50,6 +50,7 @@ if how == "silent": sys.exit(int(arg or 1))
 if how == "junk": sys.stdout.buffer.write(b"\xff\xfe\x00{{{ not json \xc3\x28 }\n" * 3); sys.exit(int(arg or 0))
 if how == "npm": print("npm error code ENOTFOUND\nnpm error network request to https://registry.npmjs.org failed", file=sys.stderr); sys.exit(1)
 if how == "fail": fail("miner acknowledgement timed out")
+if how == "full": say("fees", miner=o["--miner"]); fail(f"direct session open failed: computeChannel.{arg or 'MinerCapacityFullyReserved'}: D-0542")
 ch = "0x" + hashlib.sha256(f"{o['--prompt']}{o['--miner']}{time.time_ns()}".encode()).hexdigest(); say("opened", channel=ch, miner=o["--miner"], at=int(time.time() * 1000) + 1, escrow=o["--max-flop"])
 if how == "stubborn": signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if how == "hang": time.sleep(60)
@@ -391,6 +392,14 @@ class E2E(unittest.TestCase):
     def test_offers_that_are_gone(self):
         w = self.world(); w.mode("nooffer fee nooffer ok"); self.assertEqual(w.sh(RUN + " --tries 1")[0], 0); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])      # a refused open is not a try
         w = self.world(); w.mode("nooffer"); rc, out, err = w.sh(RUN + " --max-misses 4"); self.assertEqual(len(w.read("calls")), 4); self.assertIn("4 opens refused", out); self.assertEqual({s for _, s in w.states()}, {"noffer"})
+    def test_opens_the_chain_refused_cost_a_fee_and_stop_the_run_after_three(self):
+        w = self.world(); w.mode("full ok"); self.assertEqual(w.sh(RUN + " --tries 1")[0], 0); self.assertEqual(sorted(w.paid().values()), [1, 1, 1])      # not a try, as before
+        calls = w.read("calls"); self.assertNotIn(calls[0]["miner"], {x["miner"] for x in calls[1:]})      # the miner that cost a fee is not asked again
+        w = self.world(); w.mode("full:OfferNonceUsed full:MinerCapacityFullyReserved full:OfferExpired"); rc, out, err = w.sh(RUN + " --max-misses 20")
+        self.assertEqual((len(w.read("calls")), len(w.read("fees")), len({x["miner"] for x in w.read("calls")})), (3, 3, 3), out + err)      # three miners, one fee each
+        self.assertIn("3 opens refused by the chain, each at the cost of its fee", out); self.assertEqual({s for _, s in w.states()}, {"noffer"})
+        w = self.world(offers=1); w.mode("full"); rc, out, err = w.sh(RUN + " --min-pool 1"); self.assertEqual((len(w.read("calls")), len(w.read("fees"))), (1, 1), out + err)      # one miner: asked once
+        self.assertIn("fewer than 1 eligible offers", out)
     def test_a_cli_that_cant_reach_the_chain_opened_nothing(self):
         w = self.world(); w.mode("norpc norpc norpc norpc ok"); rc, out, err = w.sh(RUN + " --tries 1 --cap 3"); self.assertEqual((rc, sorted(w.paid().values())), (0, [1, 1, 1]), out + err)      # no try, and not toward the cap
         self.assertEqual(len(w.read("calls")), 7); self.assertIn("RPC unreachable", w.sh("python3 examples/bug_report.py floponce.db")[1])
