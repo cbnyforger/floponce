@@ -568,7 +568,8 @@ def most(max_flop, j):
 def planned_gn(a, j): return gn_per_token(a.model) * (est_tokens(j["prompt"]) + int(j.get("max_tokens") or a.max_tokens))
 
 def guard(a, j):
-    """-> why this line must not run (the 250k G_n and prompt <= ratio x answer rules), or None."""
+    """-> why this line must not run (compute above --max-gn, 240,000 G_n by default, under the 250,000 a session proposed in
+    flop-labs/network#3326; or a prompt longer than ratio x answer), or None."""
     mt = int(j.get("max_tokens") or a.max_tokens); pt = est_tokens(j["prompt"]); g = planned_gn(a, j)
     if g > a.max_gn: return f"~{g:,.0f} G_n planned (> {a.max_gn:,}): shorten the prompt"
     if pt > a.ratio * mt: return f"prompt ~{pt} tokens is more than {a.ratio:g}x max_tokens {mt}: shorten it or ask for a longer answer"
@@ -1589,7 +1590,8 @@ def main():
     r.add_argument("--rpc", default=DEFAULT_RPC, help="HTTPS RPC used to read the fee multiplier before each open")
     r.add_argument("--max-fee-multiplier", type=AMOUNT, default=CLI_FEE, help="wait while the chain fee multiplier is above this (the official CLI opens nothing above 50x, whatever you set here)")
     r.add_argument("--no-explorer", action="store_true", help=f"don't ask {EXPLORER.split('//')[1]} for the channel of the session that runs (the live "
-                   "view's link to its page; the question names the miner, not your wallet)")
+                   "view's link to its page; the first question names the miner, not your wallet, and later ones name the channel, which the chain links "
+                   "to your wallet); `check` always asks")
     r.add_argument("--cli", help="CLI command instead of npx (tests)"); r.add_argument("--dry-run", action="store_true")
     r.add_argument("--live", action="store_true", help="in a terminal, show the run in the read-only live view; only what it doesn't show is printed")
     r.add_argument("--plain", action="store_true", help="with --live: the built-in view even if Rich is installed")

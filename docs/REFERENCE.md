@@ -85,7 +85,8 @@ if the session ends without a clear result (not with `--no-explorer`). Two answe
 ### Held lines
 
 A run asks the explorer about a held line when it reaches that line, and every 5 minutes about all held ones in its ledger.
-`floponce.py check` asks once, without a run. It is free and needs no wallet. `--no-explorer` and `--dry-run` ask nothing.
+`floponce.py check` asks once, without a run. It is free and needs no wallet. A run with `--no-explorer` or `--dry-run` asks
+nothing; `check` always asks.
 
 - **`Settled` is final on the chain**: the line is done, as `paid`. It has no reply.
 - **`TimedOutRefunded` is final, and the amount is the whole escrow**: the line is `refunded`, and its work key is free again.
@@ -170,7 +171,9 @@ prompts or replies. Pick keys that change when the work should be bought again (
   from each indexer.
 - During a session the run also asks the public block explorer (testnet.flopscan.io) for the miner's newest channels, up to
   five times in the first five minutes, and picks the one your wallet opened. The request names the miner, not your wallet:
-  the run compares the answer with the public address in your keystore file. The id is for the link in the live view and for a
+  the run compares the answer with the public address in your keystore file. Once the run knows the channel, its questions
+  (every 30 s, for a held line, and from `check`) name that channel, and the explorer can see on the chain which wallet opened
+  it. The id is for the link in the live view and for a
   line that ends up held. If the CLI fails without naming a channel, the run asks once more (10 s at most): if your wallet did
   open one with that miner since the attempt began, the line is **held**, not tried again, so it can't be paid twice. Without
   an answer in that time, or with `--no-explorer`, which turns the questions off, the CLI's own words decide: if it reported an

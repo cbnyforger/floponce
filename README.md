@@ -67,8 +67,12 @@ npx @flop-labs/cli@0.12.2 keys generate --type sr25519 --out my-testnet-wallet.j
 npx @flop-labs/cli@0.12.2 --network testnet --keystore my-testnet-wallet.json --password-env FLOP_PW faucet request
 ```
 
-The faucet's first grant is 1 FLOP, and it can refuse when it is busy or empty; then try again later. Check the fees before you
-spend it: [a high fee can use up a small wallet](#fees-and-a-small-wallet).
+The faucet's first grant is 5 FLOP (1 FLOP until mid-December 2026), and it can refuse when it is busy or its daily limit is
+reached; then try again later. A later grant (10 FLOP) needs the earlier one to have paid an independent miner, and the faucet
+counts a session only if the miner got at least its refill minimum: 0.425 FLOP on 18 December 2026, so 0.5 FLOP of escrow, since
+the miner gets 85% of it on a cooperative settle. floponce pays each offer's minimum, which can be lower: `python3 floponce.py
+miners` shows it for each miner. Check the fees before you spend: [a high fee can use up a small
+wallet](#fees-and-a-small-wallet).
 
 Already have a testnet wallet? Save its exported keystore as `my-testnet-wallet.json`. Git ignores that file; never
 commit it. [`my-testnet-wallet.example.json`](my-testnet-wallet.example.json) shows its shape, without a real key.
@@ -113,11 +117,13 @@ Every open costs a chain fee on top of the escrow, and the testnet multiplies th
 nothing while the multiplier is above 50x.** By default floponce then waits, up to an hour, and stops without spending. Start it
 again when the multiplier is lower; `python3 start.py --dry-run` shows it, free.
 
-In mid-December 2026 the multiplier was above 50x most of the time
-([#3749](https://github.com/flop-labs/network/issues/3749)). Just under 50x, an open cost more than 0.5 FLOP in fees, also when it
-failed because the wallet held too little ([#3753](https://github.com/flop-labs/network/issues/3753)). So 1 FLOP may not be enough
-for a first session. Before each open, floponce compares the wallet's balance with the escrow and an estimate of this fee. If no
-offer fits, it stops, and nothing is opened or charged.
+On 18 December 2026 at 4:30 PM ET it was 99.7x, at the chain's own cap of 100x. The official CLI has no option to go above 50x:
+not 0.12.2, which floponce runs, and not the newer 0.12.3
+([#3658](https://github.com/flop-labs/network/issues/3658), [#3749](https://github.com/flop-labs/network/issues/3749)). Just
+under 50x, an open costs about 0.6 FLOP in fees, also when it fails because the wallet holds too little
+([#3753](https://github.com/flop-labs/network/issues/3753)), so a 5 FLOP grant pays for a few sessions, not many. Before each
+open, floponce compares the wallet's balance with the escrow and an estimate of this fee. If no offer fits, it stops, and
+nothing is opened or charged.
 
 ## Before you spend
 
@@ -146,8 +152,15 @@ offer fits, it stops, and nothing is opened or charged.
   python3 floponce.py resolve issue-3744 --retry     # it was not: the line may run again
   ```
 
-- **Keep it honest.** Use one wallet per operator, never pay your own miners, and don't resend the same work to inflate
-  spend.
+- **What other sites see.** Your wallet's address goes only to the chain node (`--rpc`, the public FLOP node by default),
+  which the official CLI uses anyway. The offer indexers (`--indexer`, community sites, not FLOP Labs) and the block explorer
+  (testnet.flopscan.io) see your IP address and when you ask. The official CLI reads your offer from the same indexer seconds
+  before it opens your channel, and during a session floponce asks the explorer about that channel by its id, which the chain
+  links to your wallet. So the explorer, and an indexer that compares times, can tell which wallet is yours.
+  `--no-explorer` stops the explorer questions, and with them the link in the view, the check on a CLI that fails without
+  naming a channel, and `--pick fast`; `check` always asks the explorer.
+- **Keep it honest.** Use one wallet per operator, never pay your own miners, and don't resend the same work, or pad a
+  prompt, to inflate spend or compute.
 
 ## Pick miners by their history
 

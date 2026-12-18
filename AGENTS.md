@@ -17,7 +17,7 @@ Use the plain commands below. `start.py` and the live view need a person at a te
   try. Only the user decides that.
 - **Don't work around the fee limit.** Above 50x the official CLI opens nothing. Tell the user, and try again later.
 - **Keep it honest.** Never pay the user's own miners (put their addresses in a file for `--exclude`), and don't resend the same
-  work to inflate spend.
+  work, or pad a prompt, to inflate spend or compute.
 
 ## Run a job file
 
